@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "id": "litematica_automine",
+  "version": "${version}",
+  "name": "Litematica AutoMiner 3x3",
+  "description": "Client-side Fabric mod for Minecraft 1.21.11 that auto-mines blocks conflicting with Litematica schematics, optimized for 3x3 center-targeting pickaxes.",
+  "authors": [
+    "CustomMod"
+  ],
+  "contact": {},
+  "license": "MIT",
+  "environment": "client",
+  "entrypoints": {
+    "client": [
+      "com.automine.litematica.LitematicaAutoMiner"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=${loader_version}",
+    "minecraft": "~${minecraft_version}",
+    "java": ">=21",
+    "fabric-api": "*",
+    "litematica": "*",
+    "malilib": "*"
+  }
+}
