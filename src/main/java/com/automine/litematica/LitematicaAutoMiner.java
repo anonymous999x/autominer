@@ -15,8 +15,8 @@ import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.option.KeyBinding;
 import net.minecraft.client.util.InputUtil;
 import net.minecraft.text.Text;
-import net.minecraft.util.Hand;
 import net.minecraft.util.Identifier;
+import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.util.math.Vec3d;
 import org.lwjgl.glfw.GLFW;
 
@@ -26,7 +26,7 @@ import java.util.concurrent.ThreadLocalRandom;
 /**
  * Fabric Client Mod for Minecraft 1.21.11
  * Auto-mines blocks conflicting with Litematica schematics using 3x3 center-targeting
- * and automatic 1x1 edge fallback.
+ * and vanilla attackKey holding so breaking progress is never reset by the client.
  */
 public class LitematicaAutoMiner implements ClientModInitializer {
 
@@ -38,6 +38,7 @@ public class LitematicaAutoMiner implements ClientModInitializer {
 
     private KeyBinding toggleKey;
     private SchematicScanner.MiningTarget currentTarget = null;
+    private boolean holdingAttack = false;
     private int cooldownTicks = 0;
     private int statusTickCounter = 0;
     private float lastHealth = -1.0f;
@@ -67,6 +68,7 @@ public class LitematicaAutoMiner implements ClientModInitializer {
                         .then(ClientCommandManager.literal("stop").executes(ctx -> {
                             config.enabled = false;
                             currentTarget = null;
+                            releaseAttack(MinecraftClient.getInstance());
                             ctx.getSource().sendFeedback(Text.literal("[AutoMine 3x3] Stopped."));
                             return 1;
                         }))
@@ -85,6 +87,7 @@ public class LitematicaAutoMiner implements ClientModInitializer {
                                                 }
                                             }
                                             currentTarget = null;
+                                            releaseAttack(MinecraftClient.getInstance());
                                             ctx.getSource().sendFeedback(Text.literal(
                                                     "[AutoMine 3x3] Mode set to: " + config.mode));
                                             return 1;
@@ -117,6 +120,7 @@ public class LitematicaAutoMiner implements ClientModInitializer {
                                         .executes(ctx -> {
                                             config.strictBounds = BoolArgumentType.getBool(ctx, "enabled");
                                             currentTarget = null;
+                                            releaseAttack(MinecraftClient.getInstance());
                                             ctx.getSource().sendFeedback(Text.literal(
                                                     "[AutoMine 3x3] Strict schematic bounds: " + config.strictBounds));
                                             return 1;
@@ -141,12 +145,14 @@ public class LitematicaAutoMiner implements ClientModInitializer {
 
     private void onClientTick(MinecraftClient client) {
         if (client.player == null || client.world == null || client.interactionManager == null) {
+            releaseAttack(client);
             return;
         }
 
         while (toggleKey.wasPressed()) {
             config.enabled = !config.enabled;
             currentTarget = null;
+            releaseAttack(client);
             lastHealth = client.player.getHealth();
             client.player.sendMessage(
                     Text.literal("[AutoMine 3x3] " + (config.enabled ? "ON (" + config.mode + ")" : "OFF")),
@@ -155,6 +161,7 @@ public class LitematicaAutoMiner implements ClientModInitializer {
         }
 
         if (!config.enabled) {
+            releaseAttack(client);
             lastHealth = client.player.getHealth();
             return;
         }
@@ -164,6 +171,7 @@ public class LitematicaAutoMiner implements ClientModInitializer {
         if (lastHealth > 0 && currentHealth < lastHealth - 0.5f) {
             config.enabled = false;
             currentTarget = null;
+            releaseAttack(client);
             client.player.sendMessage(
                     Text.literal("[AutoMine 3x3] Stopped: Player took damage."),
                     false
@@ -175,24 +183,38 @@ public class LitematicaAutoMiner implements ClientModInitializer {
 
         // Pause safely when a GUI screen is open or player is eating/using an item
         if (client.currentScreen != null || client.player.isUsingItem()) {
+            releaseAttack(client);
             return;
         }
 
         if (cooldownTicks > 0) {
+            releaseAttack(client);
             cooldownTicks--;
             return;
         }
 
         WorldSchematic schematicWorld = SchematicWorldHandler.getSchematicWorld();
         if (schematicWorld == null) {
+            releaseAttack(client);
             return;
         }
 
         schematicBounds.refreshIfNeeded();
 
+        // If the previous target block just broke, release click and wait a short natural delay
+        if (currentTarget != null && client.world.getBlockState(currentTarget.pos()).isAir()) {
+            releaseAttack(client);
+            currentTarget = null;
+            cooldownTicks = ThreadLocalRandom.current().nextInt(
+                    config.minBreakDelayTicks, config.maxBreakDelayTicks + 1
+            );
+            return;
+        }
+
         // Validate existing target or scan for optimal 3x3 center / 1x1 edge block
         if (currentTarget == null || !SchematicScanner.isTargetStillValid(
                 client, schematicWorld, schematicBounds, config, currentTarget)) {
+            releaseAttack(client);
             currentTarget = SchematicScanner.findBestTarget(
                     client, schematicWorld, schematicBounds, config
             );
@@ -209,6 +231,7 @@ public class LitematicaAutoMiner implements ClientModInitializer {
         if (!toolReady) {
             config.enabled = false;
             currentTarget = null;
+            releaseAttack(client);
             client.player.sendMessage(
                     Text.literal("[AutoMine 3x3] Stopped: No safe tool with sufficient durability available."),
                     false
@@ -219,17 +242,17 @@ public class LitematicaAutoMiner implements ClientModInitializer {
         // Smoothly rotate camera to the exact intended face of the target block
         Vec3d aimPoint = RotationController.getFaceAimPoint(currentTarget.pos(), currentTarget.hitSide());
         boolean aimed = RotationController.rotateSmoothlyTowards(client, client.player, aimPoint, config);
-        if (!aimed) {
+
+        boolean crosshairLocked = client.crosshairTarget instanceof BlockHitResult hit
+                && hit.getBlockPos().equals(currentTarget.pos())
+                && hit.getSide() == currentTarget.hitSide();
+
+        if (!aimed || !crosshairLocked) {
+            releaseAttack(client);
             return;
         }
 
-        // Final raycast confirmation before swinging
-        if (!RotationController.canSeeFace(client, currentTarget.pos(), currentTarget.hitSide(), config.maxReach)) {
-            currentTarget = null;
-            return;
-        }
-
-        // Periodically show mode & 3x3 score on the action bar
+        // Show mode & 3x3 score on action bar
         if (++statusTickCounter >= 10) {
             statusTickCounter = 0;
             String modeTag = currentTarget.use3x3()
@@ -238,18 +261,21 @@ public class LitematicaAutoMiner implements ClientModInitializer {
             client.player.sendMessage(Text.literal("[AutoMine] " + modeTag), true);
         }
 
-        boolean breaking = client.interactionManager.updateBlockBreakingProgress(
-                currentTarget.pos(), currentTarget.hitSide()
-        );
-        if (breaking) {
-            client.player.swingHand(Hand.MAIN_HAND);
-        }
+        // Hold native vanilla attackKey so Minecraft's own handleBlockBreaking breaks the block cleanly
+        holdAttack(client);
+    }
 
-        if (client.world.getBlockState(currentTarget.pos()).isAir()) {
-            currentTarget = null;
-            cooldownTicks = ThreadLocalRandom.current().nextInt(
-                    config.minBreakDelayTicks, config.maxBreakDelayTicks + 1
-            );
+    private void holdAttack(MinecraftClient client) {
+        if (!holdingAttack || !client.options.attackKey.isPressed()) {
+            client.options.attackKey.setPressed(true);
+            holdingAttack = true;
+        }
+    }
+
+    private void releaseAttack(MinecraftClient client) {
+        if (holdingAttack && client != null && client.options != null) {
+            client.options.attackKey.setPressed(false);
+            holdingAttack = false;
         }
     }
 }
