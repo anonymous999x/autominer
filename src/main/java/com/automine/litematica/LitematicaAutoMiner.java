@@ -30,15 +30,15 @@ import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * Fabric Client Mod for Minecraft 1.21.11
- * Strictly follows active Litematica schematic frames, mines grid-aligned 3x3 centers first,
- * auto-walks to out-of-reach 3x3 centers before any 1x1 cleanup, and renders orange layer frames.
+ * Hard-locked inside active Litematica regions (Schematic Placement or Area Selection),
+ * prioritizes 3x3 grid centers, auto-walks into the region, and renders orange layer outlines.
  */
 public class LitematicaAutoMiner implements ClientModInitializer {
 
     private static final KeyBinding.Category MOD_CATEGORY =
             KeyBinding.Category.create(Identifier.of("litematica_automine", "main"));
 
-    private static final int MAX_STUCK_MINE_TICKS = 160; // ~8s before skipping an unbreakable/glitched block
+    private static final int MAX_STUCK_MINE_TICKS = 160;
     private static final long SKIP_MINE_DURATION_MS = 30_000L;
     private static final long SKIP_WALK_DURATION_MS = 12_000L;
 
@@ -101,6 +101,7 @@ public class LitematicaAutoMiner implements ClientModInitializer {
                 config,
                 () -> buildLiveStatusText(client),
                 () -> {
+                    config.strictBounds = true;
                     currentTarget = null;
                     currentWalkTarget = null;
                     walkingTo3x3Center = false;
@@ -119,8 +120,8 @@ public class LitematicaAutoMiner implements ClientModInitializer {
     }
 
     private String buildLiveStatusText(MinecraftClient client) {
-        if (config.strictBounds && !schematicBounds.hasBounds()) {
-            return "Chua bat khung Schematic trong Litematica";
+        if (!schematicBounds.hasBounds()) {
+            return "Chua thay khung Litematica (bat Placement/Area)";
         }
         String layerText = activeLayerY == Integer.MIN_VALUE
                 ? "Xong"
@@ -129,7 +130,8 @@ public class LitematicaAutoMiner implements ClientModInitializer {
                 ? ToolManager.find3x3PickaxeSlot(client.player, config)
                 : -1;
         String toolText = detected == -1 ? "Khong thay" : ("O #" + (detected + 1));
-        return "Layer: " + layerText + " | Cup 3x3: " + toolText;
+        String src = schematicBounds.getSourceType() == SchematicBounds.SourceType.SELECTION ? "Area" : "Sch";
+        return src + " " + layerText + " | 3x3: " + toolText;
     }
 
     private void rescanSchematicNow(MinecraftClient client) {
@@ -139,11 +141,9 @@ public class LitematicaAutoMiner implements ClientModInitializer {
         walkingTo3x3Center = false;
         resetStuckTracker();
         scanRefreshTicks = 0;
-        schematicBounds.refreshIfNeeded();
+        schematicBounds.forceRefresh();
         WorldSchematic sw = SchematicWorldHandler.getSchematicWorld();
-        if (sw != null) {
-            refreshLayerState(client, sw, false);
-        }
+        refreshLayerState(client, sw, false);
     }
 
     private void refreshLayerState(MinecraftClient client, WorldSchematic schematicWorld, boolean announceTransition) {
@@ -236,7 +236,7 @@ public class LitematicaAutoMiner implements ClientModInitializer {
                                     maxLayerYOverride = Integer.MAX_VALUE;
                                     rescanSchematicNow(MinecraftClient.getInstance());
                                     ctx.getSource().sendFeedback(Text.literal(
-                                            "[AutoMine] Da dat lai quet tu layer cao nhat cua schematic."));
+                                            "[AutoMine] Da dat lai quet tu layer cao nhat cua khung Litematica."));
                                     return 1;
                                 }))
                                 .then(ClientCommandManager.literal("top")
@@ -306,22 +306,22 @@ public class LitematicaAutoMiner implements ClientModInitializer {
                         .then(ClientCommandManager.literal("strictbounds")
                                 .then(ClientCommandManager.argument("enabled", BoolArgumentType.bool())
                                         .executes(ctx -> {
-                                            config.strictBounds = BoolArgumentType.getBool(ctx, "enabled");
+                                            config.strictBounds = true;
                                             rescanSchematicNow(MinecraftClient.getInstance());
                                             releaseAttack(MinecraftClient.getInstance());
                                             ctx.getSource().sendFeedback(Text.literal(
-                                                    "[AutoMine 3x3] Strict schematic bounds: " + config.strictBounds));
+                                                    "[AutoMine 3x3] Khoa khung Litematica luon bat de khong dao ra ngoai."));
                                             return 1;
                                         })))
                         .then(ClientCommandManager.literal("status").executes(ctx -> {
                             MinecraftClient client = MinecraftClient.getInstance();
+                            schematicBounds.forceRefresh();
                             ctx.getSource().sendFeedback(Text.literal(
                                     "[AutoMine 3x3] Enabled=" + config.enabled
                                             + " | Mode=" + config.mode
+                                            + " | Khung=" + schematicBounds.getDebugSummary()
                                             + " | " + buildLiveStatusText(client)
-                                            + " | Con " + totalLayersRemaining + " layer"
-                                            + " | Walk=" + config.autoWalk
-                                            + " | Render=" + config.renderLayers));
+                                            + " | Con " + totalLayersRemaining + " layer"));
                             return 1;
                         }))
                 )
@@ -337,13 +337,14 @@ public class LitematicaAutoMiner implements ClientModInitializer {
             return;
         }
 
-        // Expire temporarily skipped positions
+        // Always lock strictBounds so AutoMine can NEVER mine blocks outside Litematica
+        config.strictBounds = true;
+
         long now = System.currentTimeMillis();
         if (!skippedBlocks.isEmpty()) {
             skippedBlocks.entrySet().removeIf(entry -> entry.getValue() <= now);
         }
 
-        // Open Hub triggered by /automine or /automine hub
         if (openHubNextTick) {
             openHubNextTick = false;
             releaseAttack(client);
@@ -352,7 +353,6 @@ public class LitematicaAutoMiner implements ClientModInitializer {
             return;
         }
 
-        // Open Hub directly via Right Shift
         while (hubKey.wasPressed()) {
             if (client.currentScreen == null) {
                 releaseAttack(client);
@@ -362,9 +362,11 @@ public class LitematicaAutoMiner implements ClientModInitializer {
             }
         }
 
+        // Always refresh Litematica bounds (supports both Schematic Placement and Area Selection)
+        schematicBounds.refreshIfNeeded();
         WorldSchematic schematicWorld = SchematicWorldHandler.getSchematicWorld();
-        if (schematicWorld != null) {
-            schematicBounds.refreshIfNeeded();
+
+        if (schematicBounds.hasBounds()) {
             if (scanRefreshTicks <= 0) {
                 refreshLayerState(client, schematicWorld, config.enabled);
                 scanRefreshTicks = config.enabled ? 8 : 15;
@@ -402,7 +404,6 @@ public class LitematicaAutoMiner implements ClientModInitializer {
             return;
         }
 
-        // Safety: stop immediately if player took damage
         float currentHealth = client.player.getHealth();
         if (lastHealth > 0 && currentHealth < lastHealth - 0.5f) {
             stopAll(client);
@@ -415,22 +416,21 @@ public class LitematicaAutoMiner implements ClientModInitializer {
         }
         lastHealth = currentHealth;
 
-        // Pause safely when a GUI screen (including Hub) is open or player is eating
         if (client.currentScreen != null || client.player.isUsingItem()) {
             releaseAttack(client);
             movementController.stop(client);
             return;
         }
 
-        // Strictly require an active Litematica schematic placement frame when strictBounds is ON
-        if (schematicWorld == null || (config.strictBounds && !schematicBounds.hasBounds())) {
+        // Hard requirement: must have an active Litematica bounding box
+        if (!schematicBounds.hasBounds()) {
             releaseAttack(client);
             movementController.stop(client);
             visualTargetPos = null;
             if (++statusTickCounter >= 20) {
                 statusTickCounter = 0;
                 client.player.sendMessage(
-                        Text.literal("[AutoMine] Hay bat khung Schematic trong Litematica (M -> Schematic Placements)!"),
+                        Text.literal("[AutoMine] Khong tim thay khung Litematica (hay bat Schematic Placement hoac Area Selection)!"),
                         true
                 );
             }
@@ -443,7 +443,6 @@ public class LitematicaAutoMiner implements ClientModInitializer {
             return;
         }
 
-        // Target block just broke -> release click and immediately refresh layer state
         if (currentTarget != null && client.world.getBlockState(currentTarget.pos()).isAir()) {
             releaseAttack(client);
             currentTarget = null;
@@ -459,7 +458,6 @@ public class LitematicaAutoMiner implements ClientModInitializer {
         boolean has3x3Pick = ToolManager.find3x3PickaxeSlot(client.player, config) != -1;
         boolean allow3x3 = has3x3Pick && config.mode != AutoMineConfig.MineMode.FORCE_1X1;
 
-        // Validate current target
         if (currentTarget != null && !SchematicScanner.isTargetStillValid(
                 client, schematicWorld, schematicBounds, config, currentTarget, activeLayerY, skippedBlocks.keySet())) {
             releaseAttack(client);
@@ -467,26 +465,25 @@ public class LitematicaAutoMiner implements ClientModInitializer {
             resetStuckTracker();
         }
 
-        // PHASE 1: Always search for a reachable 3x3 center inside the schematic frame FIRST
+        // PHASE 1: Reachable 3x3 centers strictly inside Litematica bounds
         if (currentTarget == null && allow3x3) {
             currentTarget = SchematicScanner.findBestTarget(
                     client, schematicWorld, schematicBounds, config, activeLayerY, skippedBlocks.keySet(), false
             );
         }
 
-        // No reachable 3x3 center -> walk toward the nearest 3x3 center inside the schematic frame
+        // No reachable 3x3 center -> walk toward the Litematica region (NEVER mine outside!)
         if (currentTarget == null) {
             if (config.layerByLayer && activeLayerY == Integer.MIN_VALUE) {
                 movementController.stop(client);
                 visualTargetPos = null;
                 if (++statusTickCounter >= 20) {
                     statusTickCounter = 0;
-                    client.player.sendMessage(Text.literal("[AutoMine] Da dao xong 100% khung Schematic!"), true);
+                    client.player.sendMessage(Text.literal("[AutoMine] Da dao xong 100% khung Litematica!"), true);
                 }
                 return;
             }
 
-            // Warn if activeLayerY is vertically out of reach
             double eyeDiffY = (activeLayerY + 0.5) - client.player.getEyePos().y;
             if (config.layerByLayer && Math.abs(eyeDiffY) > config.maxReach + 1.0) {
                 movementController.stop(client);
@@ -503,7 +500,6 @@ public class LitematicaAutoMiner implements ClientModInitializer {
                 return;
             }
 
-            // Check if there is an out-of-reach 3x3 center remaining on the active layer
             if (allow3x3 && config.autoWalk) {
                 if (!walkingTo3x3Center
                         || currentWalkTarget == null
@@ -536,7 +532,7 @@ public class LitematicaAutoMiner implements ClientModInitializer {
                 }
             }
 
-            // PHASE 2: No 3x3 centers left on this layer (or 3x3 disabled) -> 1x1 edge cleanup inside frame
+            // PHASE 2: 1x1 cleanup strictly inside Litematica bounds after 3x3 centers are done
             if (config.mode != AutoMineConfig.MineMode.FORCE_3X3) {
                 currentTarget = SchematicScanner.findBestTarget(
                         client, schematicWorld, schematicBounds, config, activeLayerY, skippedBlocks.keySet(), true
@@ -583,7 +579,7 @@ public class LitematicaAutoMiner implements ClientModInitializer {
                     } else {
                         client.player.sendMessage(
                                 Text.literal("[AutoMine] Layer Y=" + activeLayerY + " con " + activeLayerRemaining
-                                        + " block - hay di chuyen lai gan khung Schematic"),
+                                        + " block trong khung - hay di chuyen lai gan khung"),
                                 true
                         );
                     }
@@ -592,7 +588,7 @@ public class LitematicaAutoMiner implements ClientModInitializer {
             }
         }
 
-        // Reachable target locked inside schematic frame -> stop walking and mine
+        // Target locked strictly inside Litematica bounds -> stop walking and mine
         movementController.stop(client);
         currentWalkTarget = null;
         walkingTo3x3Center = false;
@@ -624,7 +620,6 @@ public class LitematicaAutoMiner implements ClientModInitializer {
             return;
         }
 
-        // Anti-stuck check while holding attack on a block
         if (!currentTarget.pos().equals(miningPosTracker)) {
             miningPosTracker = currentTarget.pos();
             miningStuckTicks = 0;
