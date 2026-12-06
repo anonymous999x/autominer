@@ -28,8 +28,9 @@ import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * Fabric Client Mod for Minecraft 1.21.11
- * Layer-by-layer Litematica autominer with 3x3 center targeting, auto-walking,
- * vanilla attackKey holding, and orange square outlines for pending layers.
+ * Layer-by-layer Litematica autominer with unified toggleable Hub GUI,
+ * 3x3 center targeting, auto-walking, vanilla attackKey holding,
+ * and orange square outlines for pending layers.
  */
 public class LitematicaAutoMiner implements ClientModInitializer {
 
@@ -41,11 +42,13 @@ public class LitematicaAutoMiner implements ClientModInitializer {
     private final MovementController movementController = new MovementController();
 
     private KeyBinding toggleKey;
+    private KeyBinding hubKey;
     private SchematicScanner.MiningTarget currentTarget = null;
     private BlockPos currentWalkTarget = null;
     private volatile List<SchematicScanner.PendingLayerBox> pendingLayerBoxes = Collections.emptyList();
     private volatile BlockPos visualTargetPos = null;
 
+    private boolean openHubNextTick = false;
     private boolean holdingAttack = false;
     private int activeLayerY = Integer.MIN_VALUE;
     private int layerRefreshTicks = 0;
@@ -64,6 +67,13 @@ public class LitematicaAutoMiner implements ClientModInitializer {
                 MOD_CATEGORY
         ));
 
+        hubKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+                "key.litematica_automine.hub",
+                InputUtil.Type.KEYSYM,
+                GLFW.GLFW_KEY_RIGHT_SHIFT,
+                MOD_CATEGORY
+        ));
+
         registerCommands();
         LayerOutlineRenderer.register(
                 () -> config.renderLayers,
@@ -73,9 +83,67 @@ public class LitematicaAutoMiner implements ClientModInitializer {
         ClientTickEvents.END_CLIENT_TICK.register(this::onClientTick);
     }
 
+    private AutoMineHubScreen createHubScreen(MinecraftClient client) {
+        return new AutoMineHubScreen(
+                config,
+                () -> buildLiveStatusText(client),
+                () -> {
+                    currentTarget = null;
+                    currentWalkTarget = null;
+                    layerRefreshTicks = 0;
+                    renderRefreshTicks = 0;
+                    if (!config.enabled) {
+                        visualTargetPos = null;
+                        releaseAttack(client);
+                        movementController.stop(client);
+                    } else if (!config.autoWalk) {
+                        movementController.stop(client);
+                    }
+                },
+                () -> rescanSchematicNow(client)
+        );
+    }
+
+    private String buildLiveStatusText(MinecraftClient client) {
+        String layerText = activeLayerY == Integer.MIN_VALUE ? "Done" : ("Y=" + activeLayerY);
+        int detected = client.player != null
+                ? ToolManager.find3x3PickaxeSlot(client.player, config)
+                : -1;
+        String toolText = detected == -1 ? "Khong thay" : ("O #" + (detected + 1));
+        return "Layer: " + layerText + "  |  Cup 3x3: " + toolText;
+    }
+
+    private void rescanSchematicNow(MinecraftClient client) {
+        currentTarget = null;
+        currentWalkTarget = null;
+        activeLayerY = Integer.MIN_VALUE;
+        layerRefreshTicks = 0;
+        renderRefreshTicks = 0;
+        schematicBounds.refreshIfNeeded();
+        WorldSchematic sw = SchematicWorldHandler.getSchematicWorld();
+        if (sw != null && client.player != null && client.world != null) {
+            activeLayerY = SchematicScanner.findHighestActiveLayerY(client, sw, schematicBounds, config);
+            if (config.renderLayers) {
+                pendingLayerBoxes = SchematicScanner.findPendingLayerBoxes(
+                        client, sw, schematicBounds, config, activeLayerY
+                );
+            } else {
+                pendingLayerBoxes = Collections.emptyList();
+            }
+        }
+    }
+
     private void registerCommands() {
         ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) ->
                 dispatcher.register(ClientCommandManager.literal("automine")
+                        .executes(ctx -> {
+                            openHubNextTick = true;
+                            return 1;
+                        })
+                        .then(ClientCommandManager.literal("hub").executes(ctx -> {
+                            openHubNextTick = true;
+                            return 1;
+                        }))
                         .then(ClientCommandManager.literal("start").executes(ctx -> {
                             config.enabled = true;
                             currentTarget = null;
@@ -183,18 +251,12 @@ public class LitematicaAutoMiner implements ClientModInitializer {
                                         })))
                         .then(ClientCommandManager.literal("status").executes(ctx -> {
                             MinecraftClient client = MinecraftClient.getInstance();
-                            int detected = client.player != null
-                                    ? ToolManager.find3x3PickaxeSlot(client.player, config)
-                                    : -1;
-                            String slotText = detected == -1 ? "None" : ("Hotbar #" + (detected + 1));
-                            String layerText = activeLayerY == Integer.MIN_VALUE ? "Done" : ("Y=" + activeLayerY);
                             ctx.getSource().sendFeedback(Text.literal(
                                     "[AutoMine 3x3] Enabled=" + config.enabled
                                             + " | Mode=" + config.mode
-                                            + " | Layer=" + config.layerByLayer + " (" + layerText + ")"
+                                            + " | " + buildLiveStatusText(client)
                                             + " | Walk=" + config.autoWalk
-                                            + " | Render=" + config.renderLayers
-                                            + " | 3x3=" + slotText));
+                                            + " | Render=" + config.renderLayers));
                             return 1;
                         }))
                 )
@@ -210,12 +272,31 @@ public class LitematicaAutoMiner implements ClientModInitializer {
             return;
         }
 
+        // Open Hub triggered by /automine or /automine hub (after chat screen closes)
+        if (openHubNextTick) {
+            openHubNextTick = false;
+            releaseAttack(client);
+            movementController.stop(client);
+            client.setScreen(createHubScreen(client));
+            return;
+        }
+
+        // Open Hub directly via Right Shift
+        while (hubKey.wasPressed()) {
+            if (client.currentScreen == null) {
+                releaseAttack(client);
+                movementController.stop(client);
+                client.setScreen(createHubScreen(client));
+                return;
+            }
+        }
+
         WorldSchematic schematicWorld = SchematicWorldHandler.getSchematicWorld();
         if (schematicWorld != null) {
             schematicBounds.refreshIfNeeded();
         }
 
-        // Keep orange layer overlay updated even before pressing K so user sees pending layers
+        // Keep orange layer overlay updated even while Hub is open or AutoMine is off
         if (config.renderLayers && schematicWorld != null) {
             if (renderRefreshTicks <= 0) {
                 if (activeLayerY == Integer.MIN_VALUE || !config.enabled) {
@@ -270,7 +351,7 @@ public class LitematicaAutoMiner implements ClientModInitializer {
         }
         lastHealth = currentHealth;
 
-        // Pause safely when a GUI screen is open or player is eating/using an item
+        // Pause safely when a GUI screen (including the Hub) is open or player is eating
         if (client.currentScreen != null || client.player.isUsingItem()) {
             releaseAttack(client);
             movementController.stop(client);
