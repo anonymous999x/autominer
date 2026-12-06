@@ -22,7 +22,7 @@ jobs:
       - name: Build JAR with Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '9.2.1'
+          gradle-version: '9.4.0'
 
       - name: Run Gradle build
         run: gradle build
