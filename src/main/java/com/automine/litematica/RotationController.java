@@ -11,14 +11,11 @@ import net.minecraft.util.math.Vec3d;
 import net.minecraft.world.RaycastContext;
 
 /**
- * Handles strict line-of-sight verification (never targets through walls),
- * front-of-player cone filtering, and smooth vanilla-safe camera aiming.
+ * Handles strict front-cone filtering, dual-raycast line-of-sight verification
+ * (never targets through walls), and smooth vanilla-safe camera aiming.
  */
 public class RotationController {
 
-    /**
-     * Exact center point on the target face of a block.
-     */
     public static Vec3d getFaceAimPoint(BlockPos pos, Direction face) {
         return new Vec3d(
                 pos.getX() + 0.5 + face.getOffsetX() * 0.5,
@@ -28,8 +25,8 @@ public class RotationController {
     }
 
     /**
-     * Checks that a target point lies strictly in front of the player's current facing direction
-     * (within maxHorizAngleDeg left/right horizontally and inside the forward 3D view hemisphere).
+     * Checks that a target point lies strictly in front of the player's horizontal facing
+     * direction within +/- maxHorizAngleDeg (never behind or far off to the side).
      */
     public static boolean isInFrontOfPlayer(
             ClientPlayerEntity player,
@@ -50,31 +47,45 @@ public class RotationController {
         }
 
         double yawRad = Math.toRadians(player.getYaw());
-        double pitchRad = Math.toRadians(player.getPitch());
         double lookHorizX = -Math.sin(yawRad);
         double lookHorizZ = Math.cos(yawRad);
-        double cosPitch = Math.cos(pitchRad);
-        double look3dX = lookHorizX * cosPitch;
-        double look3dY = -Math.sin(pitchRad);
-        double look3dZ = lookHorizZ * cosPitch;
 
-        // Reject anything behind the player's 3D view
-        double invDist3d = 1.0 / Math.sqrt(dist3dSq);
-        double dot3d = (dx * look3dX + dy * look3dY + dz * look3dZ) * invDist3d;
-        if (dot3d < 0.15) {
-            return false;
-        }
-
-        // If directly above/below feet horizontally, require actively looking toward it
         double horizDistSq = dx * dx + dz * dz;
         if (horizDistSq < 0.25) {
-            return dot3d >= 0.55;
+            // Directly below/above player: only accept if player is actually looking toward it
+            double pitchRad = Math.toRadians(player.getPitch());
+            double cosPitch = Math.cos(pitchRad);
+            double look3dX = lookHorizX * cosPitch;
+            double look3dY = -Math.sin(pitchRad);
+            double look3dZ = lookHorizZ * cosPitch;
+            double dot3d = (dx * look3dX + dy * look3dY + dz * look3dZ) / Math.sqrt(dist3dSq);
+            return dot3d >= 0.45;
         }
 
         double invHoriz = 1.0 / Math.sqrt(horizDistSq);
         double horizDot = (dx * lookHorizX + dz * lookHorizZ) * invHoriz;
         double minCos = Math.cos(Math.toRadians(maxHorizAngleDeg));
         return horizDot >= minCos;
+    }
+
+    /**
+     * Returns angular closeness to the player's horizontal facing direction (1.0 = dead center ahead).
+     */
+    public static double getForwardAlignment(ClientPlayerEntity player, Vec3d point) {
+        if (player == null || point == null) {
+            return -1.0;
+        }
+        Vec3d eyePos = player.getEyePos();
+        double dx = point.x - eyePos.x;
+        double dz = point.z - eyePos.z;
+        double horizDistSq = dx * dx + dz * dz;
+        if (horizDistSq < 1e-6) {
+            return 1.0;
+        }
+        double yawRad = Math.toRadians(player.getYaw());
+        double lookHorizX = -Math.sin(yawRad);
+        double lookHorizZ = Math.cos(yawRad);
+        return (dx * lookHorizX + dz * lookHorizZ) / Math.sqrt(horizDistSq);
     }
 
     /**
@@ -131,7 +142,7 @@ public class RotationController {
             return false;
         }
 
-        // 3. COLLIDER raycast: reject if any solid wall collider sits closer than the target face
+        // 3. COLLIDER raycast: reject if any solid collider sits closer than the target face
         BlockHitResult colliderHit = client.world.raycast(new RaycastContext(
                 eyePos,
                 rayEnd,
@@ -167,7 +178,9 @@ public class RotationController {
         double dz = aimPoint.z - eyePos.z;
         double horizDist = Math.sqrt(dx * dx + dz * dz);
 
-        float targetYaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
+        float targetYaw = horizDist < 1e-4
+                ? player.getYaw()
+                : (float) Math.toDegrees(Math.atan2(-dx, dz));
         float rawPitch = (float) (-Math.toDegrees(Math.atan2(dy, horizDist)));
         float targetPitch = MathHelper.clamp(rawPitch, -90.0f, 90.0f);
 
@@ -187,5 +200,25 @@ public class RotationController {
         float remainingYaw = Math.abs(MathHelper.wrapDegrees(targetYaw - player.getYaw()));
         float remainingPitch = Math.abs(targetPitch - player.getPitch());
         return remainingYaw <= config.aimToleranceDeg && remainingPitch <= config.aimToleranceDeg;
+    }
+
+    /**
+     * Smoothly levels camera pitch back to a target angle (e.g. 0 deg after digging down).
+     */
+    public static boolean rotatePitchSmoothlyTo(
+            ClientPlayerEntity player,
+            float targetPitch,
+            AutoMineConfig config
+    ) {
+        if (player == null || config == null) {
+            return true;
+        }
+        float clampedTarget = MathHelper.clamp(targetPitch, -90.0f, 90.0f);
+        float currentPitch = player.getPitch();
+        float delta = clampedTarget - currentPitch;
+        float maxStep = Math.max(1.0f, config.maxRotationStepDeg);
+        float step = MathHelper.clamp(delta, -maxStep, maxStep);
+        player.setPitch(MathHelper.clamp(currentPitch + step, -90.0f, 90.0f));
+        return Math.abs(clampedTarget - player.getPitch()) <= config.aimToleranceDeg;
     }
 }
