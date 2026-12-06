@@ -61,6 +61,9 @@ public class SchematicBounds {
     public boolean hasBounds() {
         return !boxes.isEmpty();
     }
+    public List<IntBox> getBoxes() {
+        return boxes;
+    }
 
     public boolean contains(BlockPos pos) {
         if (boxes.isEmpty()) {
