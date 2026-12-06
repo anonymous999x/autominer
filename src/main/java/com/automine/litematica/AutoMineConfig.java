@@ -26,8 +26,6 @@ public class AutoMineConfig {
     public boolean strictBounds = true;
     // Strictly finish the highest Y layer before mining the next layer down
     public boolean layerByLayer = true;
-    // Strictly finish the highest Y layer before mining the next layer down
-    public boolean layerByLayer = true;
 
     // Automatically walk toward the nearest block on the active layer when out of reach
     public boolean autoWalk = true;
