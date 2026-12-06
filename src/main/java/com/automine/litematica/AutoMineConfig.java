@@ -24,6 +24,7 @@ public class AutoMineConfig {
 
     // Restrict mining strictly inside active Litematica placement bounding boxes
     public boolean strictBounds = true;
+    public boolean layerByLayer = true;
 
     // Vanilla-compliant reach, smooth rotation, durability guard, and delay
     public double maxReach = 4.25;
