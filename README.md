@@ -24,8 +24,3 @@ Mod Fabric client-side cho **Minecraft 1.21.11** tự động đào block theo b
 - `/automine minscore <1-9>` — Số block tối thiểu trong cụm 3x3 để dùng cúp 3x3 (mặc định `2`).
 - `/automine strictbounds <true|false>` — Giới hạn chặt trong hộp bounding box của schematic (mặc định `true`).
 - `/automine status` — Xem trạng thái và ô cúp 3x3 đang nhận diện.
-
-## Xuất file `.jar` bằng GitHub Actions
-1. Giải nén file `.zip` này và upload toàn bộ lên một repository GitHub (bao gồm `.github/workflows/build.yml`).
-2. Vào tab **Actions** -> chạy workflow **Build Fabric Mod JAR (1.21.11)**.
-3. Tải file `.jar` tại mục **Artifacts** (`litematica-autominer-3x3-1.21.11-jar`) và chép vào `.minecraft/mods` cùng Fabric API, MaLiLib và Litematica bản `1.21.11`.
