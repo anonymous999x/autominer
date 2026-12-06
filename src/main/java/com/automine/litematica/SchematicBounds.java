@@ -12,11 +12,17 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Reads active Litematica bounding boxes reliably across 1.21.x Litematica builds.
- * Supports all enabled Schematic Placements (sub-regions, enclosing boxes, or origin+size)
- * and falls back to the active Area Selection box if no placement box is exposed.
+ * Reads active Litematica bounding boxes reliably across 1.21.x builds.
+ * Supports enabled/visible Schematic Placements (via rotated/mirrored sub-region boxes)
+ * and falls back to the active Litematica Area Selection box.
  */
 public class SchematicBounds {
+
+    public enum SourceType {
+        NONE,
+        PLACEMENT,
+        SELECTION
+    }
 
     public record IntBox(int minX, int maxX, int minY, int maxY, int minZ, int maxZ) {
         public boolean contains(int x, int y, int z) {
@@ -31,6 +37,7 @@ public class SchematicBounds {
     }
 
     private volatile List<IntBox> boxes = Collections.emptyList();
+    private volatile SourceType sourceType = SourceType.NONE;
     private long lastRefreshMs = 0L;
 
     public void refreshIfNeeded() {
@@ -45,32 +52,41 @@ public class SchematicBounds {
 
     public void forceRefresh() {
         List<IntBox> found = new ArrayList<>();
+        SourceType detectedSource = SourceType.NONE;
+
         try {
             Class<?> dataManagerClass = Class.forName("fi.dy.masa.litematica.data.DataManager");
 
-            // 1. Read all enabled Schematic Placements
+            // 1. Read active enabled & visible Schematic Placements
             Object placementManager = invokeStaticNoArg(dataManagerClass, "getSchematicPlacementManager");
             if (placementManager != null) {
                 List<Object> placements = new ArrayList<>();
-                collectPlacements(invokeNoArg(placementManager, "getAllSchematicsPlacements"), placements);
-                collectPlacements(invokeNoArg(placementManager, "getAllSchematicPlacements"), placements);
-                collectPlacements(invokeNoArg(placementManager, "getVisibleSchematicPlacements"), placements);
-
                 Object selected = invokeNoArg(placementManager, "getSelectedSchematicPlacement");
-                if (selected != null && !placements.contains(selected)) {
+                if (selected != null) {
                     placements.add(selected);
                 }
+                collectPlacements(invokeNoArg(placementManager, "getVisibleSchematicPlacements"), placements);
+                collectPlacements(invokeNoArg(placementManager, "getAllSchematicsPlacements"), placements);
+                collectPlacements(invokeNoArg(placementManager, "getAllSchematicPlacements"), placements);
 
                 for (Object placement : placements) {
                     Object enabledObj = invokeNoArg(placement, "isEnabled");
                     if (enabledObj instanceof Boolean b && !b) {
                         continue;
                     }
+                    Object renderingObj = invokeNoArg(placement, "isRenderingEnabled");
+                    if (renderingObj instanceof Boolean b && !b) {
+                        continue;
+                    }
                     extractPlacementBoxes(placement, found);
+                }
+
+                if (!found.isEmpty()) {
+                    detectedSource = SourceType.PLACEMENT;
                 }
             }
 
-            // 2. Fallback: read active Area Selection box if placement boxes were empty
+            // 2. Fallback: read active Litematica Area Selection box (stick selection)
             if (found.isEmpty()) {
                 Object selectionManager = invokeStaticNoArg(dataManagerClass, "getSelectionManager");
                 if (selectionManager != null) {
@@ -80,22 +96,46 @@ public class SchematicBounds {
                         if (found.isEmpty()) {
                             collectBoxesFromObject(invokeNoArg(currentSelection, "getSelectedSubRegionBox"), found);
                         }
+                        if (!found.isEmpty()) {
+                            detectedSource = SourceType.SELECTION;
+                        }
                     }
                 }
             }
         } catch (Throwable ignored) {
-            // Keep previously valid boxes empty safely if Litematica is not loaded
+            // Keep boxes empty safely if Litematica is unavailable
         }
 
-        this.boxes = found.isEmpty() ? Collections.emptyList() : Collections.unmodifiableList(found);
+        if (found.isEmpty()) {
+            this.boxes = Collections.emptyList();
+            this.sourceType = SourceType.NONE;
+        } else {
+            this.boxes = Collections.unmodifiableList(found);
+            this.sourceType = detectedSource;
+        }
     }
 
     public boolean hasBounds() {
         return !boxes.isEmpty();
     }
 
+    public SourceType getSourceType() {
+        return sourceType;
+    }
+
     public List<IntBox> getBoxes() {
         return boxes;
+    }
+
+    public String getDebugSummary() {
+        if (boxes.isEmpty()) {
+            return "NONE";
+        }
+        IntBox b = boxes.get(0);
+        String tag = (sourceType == SourceType.SELECTION) ? "Area" : "Schematic";
+        String extra = boxes.size() > 1 ? (" +" + (boxes.size() - 1)) : "";
+        return tag + " (" + b.minX() + "," + b.minY() + "," + b.minZ()
+                + " -> " + b.maxX() + "," + b.maxY() + "," + b.maxZ() + ")" + extra;
     }
 
     public boolean contains(BlockPos pos) {
@@ -118,13 +158,7 @@ public class SchematicBounds {
     private void extractPlacementBoxes(Object placement, List<IntBox> out) {
         int before = out.size();
 
-        // Try direct 0-arg sub-region map/collection
-        collectBoxesFromObject(invokeNoArg(placement, "getAllSubRegionBoxes"), out);
-        if (out.size() > before) {
-            return;
-        }
-
-        // Try 1-arg getSubRegionBoxes(RequiredEnabled) using PLACEMENT_ENABLED or ANY
+        // 1. Verified Litematica 1.21 method: getSubRegionBoxes(RequiredEnabled.PLACEMENT_ENABLED)
         for (Method method : placement.getClass().getMethods()) {
             if (!method.getName().equals("getSubRegionBoxes") || method.getParameterCount() != 1) {
                 continue;
@@ -145,7 +179,13 @@ public class SchematicBounds {
             }
         }
 
-        // Try enclosing box (both classic Litematica typo "getEclosingBox" and "getEnclosingBox")
+        // 2. Direct 0-arg sub-region boxes
+        collectBoxesFromObject(invokeNoArg(placement, "getAllSubRegionBoxes"), out);
+        if (out.size() > before) {
+            return;
+        }
+
+        // 3. Enclosing box (already rotated & mirrored by Litematica)
         collectBoxesFromObject(invokeNoArg(placement, "getEclosingBox"), out);
         if (out.size() > before) {
             return;
@@ -155,21 +195,27 @@ public class SchematicBounds {
             return;
         }
 
-        // Last-resort fallback: placement origin + schematic total size
-        Object originObj = invokeNoArg(placement, "getOrigin");
-        Object schematicObj = invokeNoArg(placement, "getSchematic");
-        if (originObj instanceof Vec3i origin && schematicObj != null) {
-            Object sizeObj = invokeNoArg(schematicObj, "getTotalSize");
-            if (sizeObj instanceof Vec3i size && size.getX() > 0 && size.getY() > 0 && size.getZ() > 0) {
-                addBoxUnique(
-                        out,
-                        origin.getX(),
-                        origin.getX() + size.getX() - 1,
-                        origin.getY(),
-                        origin.getY() + size.getY() - 1,
-                        origin.getZ(),
-                        origin.getZ() + size.getZ() - 1
-                );
+        // 4. Only use origin + size when there is NO rotation and NO mirror (prevents shifted boxes)
+        Object rot = invokeNoArg(placement, "getRotation");
+        Object mir = invokeNoArg(placement, "getMirror");
+        boolean noTransform = (rot == null || "NONE".equals(rot.toString()))
+                && (mir == null || "NONE".equals(mir.toString()));
+        if (noTransform) {
+            Object originObj = invokeNoArg(placement, "getOrigin");
+            Object schematicObj = invokeNoArg(placement, "getSchematic");
+            if (originObj instanceof Vec3i origin && schematicObj != null) {
+                Object sizeObj = invokeNoArg(schematicObj, "getTotalSize");
+                if (sizeObj instanceof Vec3i size && size.getX() > 0 && size.getY() > 0 && size.getZ() > 0) {
+                    addBoxUnique(
+                            out,
+                            origin.getX(),
+                            origin.getX() + size.getX() - 1,
+                            origin.getY(),
+                            origin.getY() + size.getY() - 1,
+                            origin.getZ(),
+                            origin.getZ() + size.getZ() - 1
+                    );
+                }
             }
         }
     }
@@ -226,7 +272,7 @@ public class SchematicBounds {
             return;
         }
 
-        // IntBoundingBox / BlockBox: minX..maxZ methods or fields
+        // IntBoundingBox / BlockBox
         Integer minX = readIntProp(obj, "minX", "getMinX");
         Integer maxX = readIntProp(obj, "maxX", "getMaxX");
         Integer minY = readIntProp(obj, "minY", "getMinY");
