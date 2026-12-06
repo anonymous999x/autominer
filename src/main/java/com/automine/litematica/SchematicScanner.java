@@ -15,10 +15,14 @@ import java.util.Set;
 
 /**
  * Hard-locked Litematica region scanner.
- * NEVER scans or mines any block outside the active Litematica bounding boxes
- * (supports both Schematic Placements and Area Selections).
+ * Mines ONLY visible blocks in front of the player (never through walls or behind the back)
+ * for both 3x3 and 1x1 modes while staying strictly inside active Litematica bounding boxes.
  */
 public class SchematicScanner {
+
+    // Horizontal forward cone: +/- 60 deg (120 deg front view) to pick targets, +/- 75 deg to keep breaking
+    private static final double PICK_FRONT_CONE_DEG = 60.0;
+    private static final double KEEP_FRONT_CONE_DEG = 75.0;
 
     public record MiningTarget(BlockPos pos, Direction hitSide, boolean use3x3, int score) {}
 
@@ -45,9 +49,6 @@ public class SchematicScanner {
         return false;
     }
 
-    /**
-     * Always enforces that all 9 blocks of the 3x3 swing plane stay 100% inside Litematica bounds.
-     */
     public static boolean is3x3PlaneInsideBounds(
             BlockPos center,
             Direction face,
@@ -145,9 +146,6 @@ public class SchematicScanner {
         return centers;
     }
 
-    /**
-     * Hard-locked mineability check: returns false for ANY position outside Litematica bounds.
-     */
     public static boolean isMineableBlock(
             MinecraftClient client,
             WorldSchematic schematicWorld,
@@ -173,15 +171,9 @@ public class SchematicScanner {
         if (bounds.getSourceType() == SchematicBounds.SourceType.PLACEMENT && schematicWorld != null) {
             return Area3x3Calculator.needsClearing(client, schematicWorld, pos, bounds, config);
         }
-        // Area Selection mode: clear every solid mineable block strictly inside the selected box
         return true;
     }
 
-    /**
-     * Evaluates a 3x3 swing plane strictly inside Litematica bounds.
-     * Returns -1 if ANY of the 9 blocks lies outside the Litematica box, touches lava,
-     * or already matches the schematic block.
-     */
     public static int evaluate3x3Score(
             MinecraftClient client,
             WorldSchematic schematicWorld,
@@ -233,9 +225,6 @@ public class SchematicScanner {
         return score;
     }
 
-    /**
-     * Scans ONLY inside active Litematica boxes top-down. Returns EMPTY when no box is active.
-     */
     public static LayerScanResult scanLayers(
             MinecraftClient client,
             WorldSchematic schematicWorld,
@@ -356,7 +345,6 @@ public class SchematicScanner {
         BlockPos bestAny = null;
         double bestAnyDistSq = Double.MAX_VALUE;
 
-        // Pass 1: Grid-aligned 3x3 centers inside the Litematica frame
         for (SchematicBounds.IntBox box : boxes) {
             int minY = config.layerByLayer ? activeLayerY : box.minY();
             int maxY = config.layerByLayer ? activeLayerY : box.maxY();
@@ -405,7 +393,6 @@ public class SchematicScanner {
             return bestAligned;
         }
 
-        // Pass 2: Any remaining 3x3 center strictly inside the Litematica frame
         BlockPos.Mutable mutable = new BlockPos.Mutable();
         for (SchematicBounds.IntBox box : boxes) {
             int minY = config.layerByLayer ? activeLayerY : box.minY();
@@ -529,6 +516,10 @@ public class SchematicScanner {
         return bestPos;
     }
 
+    /**
+     * Selects the best directly visible block in front of the player (both 3x3 and 1x1).
+     * Never selects blocks behind the player or occluded behind walls.
+     */
     public static MiningTarget findBestTarget(
             MinecraftClient client,
             WorldSchematic schematicWorld,
@@ -564,13 +555,13 @@ public class SchematicScanner {
         MiningTarget best3x3 = null;
         boolean best3x3BreaksFooting = true;
         boolean best3x3Aligned = false;
-        double best3x3HorizDistSq = Double.MAX_VALUE;
+        double best3x3DistSq = Double.MAX_VALUE;
 
         MiningTarget best1x1 = null;
         boolean best1x1BreaksFooting = true;
         boolean best1x1TopFace = false;
         int best1x1Y = Integer.MIN_VALUE;
-        double best1x1HorizDistSq = Double.MAX_VALUE;
+        double best1x1DistSq = Double.MAX_VALUE;
 
         int minY = config.layerByLayer ? activeLayerY : origin.getY() - radius;
         int maxY = config.layerByLayer ? activeLayerY : origin.getY() + radius;
@@ -583,22 +574,26 @@ public class SchematicScanner {
                     if (!bounds.contains(candidate) || skippedPositions.contains(candidate)) {
                         continue;
                     }
-                    if (eyePos.squaredDistanceTo(Vec3d.ofCenter(candidate)) > coarseReachSq) {
+                    double centerDistSq = eyePos.squaredDistanceTo(Vec3d.ofCenter(candidate));
+                    if (centerDistSq > coarseReachSq) {
                         continue;
                     }
                     if (!isMineableBlock(client, schematicWorld, candidate, bounds, config)) {
                         continue;
                     }
 
-                    double hdx = (candidate.getX() + 0.5) - player.getX();
-                    double hdz = (candidate.getZ() + 0.5) - player.getZ();
-                    double horizDistSq = hdx * hdx + hdz * hdz;
-
                     for (Direction face : Direction.values()) {
+                        Vec3d aimPoint = RotationController.getFaceAimPoint(candidate, face);
+
+                        // Strictly require target face to be in front of player AND directly visible (no walls)
+                        if (!RotationController.isInFrontOfPlayer(player, aimPoint, PICK_FRONT_CONE_DEG)) {
+                            continue;
+                        }
                         if (!RotationController.canSeeFace(client, candidate, face, config.maxReach)) {
                             continue;
                         }
 
+                        double faceDistSq = eyePos.squaredDistanceTo(aimPoint);
                         boolean isVerticalFace = face.getAxis() == Direction.Axis.Y;
                         boolean faceSafeFor3x3 = !config.layerByLayer || isVerticalFace;
 
@@ -622,7 +617,7 @@ public class SchematicScanner {
                                     isBetter = score > best3x3.score();
                                 } else if (y != best3x3.pos().getY()) {
                                     isBetter = y > best3x3.pos().getY();
-                                } else if (horizDistSq < best3x3HorizDistSq) {
+                                } else if (faceDistSq < best3x3DistSq) {
                                     isBetter = true;
                                 }
 
@@ -630,7 +625,7 @@ public class SchematicScanner {
                                     best3x3 = new MiningTarget(candidate, face, true, score);
                                     best3x3BreaksFooting = breaksFooting;
                                     best3x3Aligned = aligned;
-                                    best3x3HorizDistSq = horizDistSq;
+                                    best3x3DistSq = faceDistSq;
                                 }
                             }
                         }
@@ -646,7 +641,7 @@ public class SchematicScanner {
                                 isBetter = y > best1x1Y;
                             } else if (config.layerByLayer && isVerticalFace != best1x1TopFace) {
                                 isBetter = isVerticalFace;
-                            } else if (horizDistSq < best1x1HorizDistSq) {
+                            } else if (faceDistSq < best1x1DistSq) {
                                 isBetter = true;
                             }
 
@@ -655,7 +650,7 @@ public class SchematicScanner {
                                 best1x1BreaksFooting = breaksFooting;
                                 best1x1TopFace = isVerticalFace;
                                 best1x1Y = y;
-                                best1x1HorizDistSq = horizDistSq;
+                                best1x1DistSq = faceDistSq;
                             }
                         }
                     }
@@ -688,6 +683,10 @@ public class SchematicScanner {
             if (target.use3x3() && target.hitSide().getAxis() != Direction.Axis.Y) {
                 return false;
             }
+        }
+        Vec3d aimPoint = RotationController.getFaceAimPoint(target.pos(), target.hitSide());
+        if (!RotationController.isInFrontOfPlayer(client.player, aimPoint, KEEP_FRONT_CONE_DEG)) {
+            return false;
         }
         if (!RotationController.canSeeFace(client, target.pos(), target.hitSide(), config.maxReach)) {
             return false;
