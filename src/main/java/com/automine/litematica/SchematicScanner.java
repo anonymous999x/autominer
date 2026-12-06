@@ -14,10 +14,11 @@ import java.util.List;
 import java.util.Set;
 
 /**
- * Top-down layer-by-layer scanner for Litematica schematics.
- * Guarantees 100% completion of activeLayerY before moving down to Y - 1,
- * preserves player footing while clearing horizontal 3x3 planes, and builds
- * pending layer boxes for orange outline rendering.
+ * Schematic-frame-locked scanner for Litematica AutoMiner.
+ * - Strictly respects active Litematica placement bounding boxes when strictBounds is enabled.
+ * - Ensures every 3x3 swing stays 100% inside the schematic frame.
+ * - Prioritizes grid-aligned 3x3 centers (step 3 inward from schematic frame edges)
+ *   and provides dedicated walk targets to 3x3 centers before any 1x1 cleanup.
  */
 public class SchematicScanner {
 
@@ -35,10 +36,126 @@ public class SchematicScanner {
                 new LayerScanResult(Integer.MIN_VALUE, 0, 0, Collections.emptyList());
     }
 
+    public static boolean isPosInAnyBox(int x, int y, int z, List<SchematicBounds.IntBox> boxes) {
+        for (SchematicBounds.IntBox box : boxes) {
+            if (x >= box.minX() && x <= box.maxX()
+                    && y >= box.minY() && y <= box.maxY()
+                    && z >= box.minZ() && z <= box.maxZ()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /**
-     * Checks whether a block needs clearing, is breakable (hardness >= 0),
-     * and is not adjacent to lava.
+     * Verifies that all 9 blocks of the 3x3 swing plane lie strictly inside
+     * the active Litematica schematic bounding boxes.
      */
+    public static boolean is3x3PlaneInsideBounds(
+            BlockPos center,
+            Direction face,
+            List<SchematicBounds.IntBox> boxes,
+            boolean strictBounds
+    ) {
+        if (!strictBounds) {
+            return true;
+        }
+        if (boxes.isEmpty()) {
+            return false;
+        }
+        int cx = center.getX();
+        int cy = center.getY();
+        int cz = center.getZ();
+
+        switch (face.getAxis()) {
+            case Y -> {
+                for (int dx = -1; dx <= 1; dx++) {
+                    for (int dz = -1; dz <= 1; dz++) {
+                        if (!isPosInAnyBox(cx + dx, cy, cz + dz, boxes)) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            case Z -> {
+                for (int dx = -1; dx <= 1; dx++) {
+                    for (int dy = -1; dy <= 1; dy++) {
+                        if (!isPosInAnyBox(cx + dx, cy + dy, cz, boxes)) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            case X -> {
+                for (int dy = -1; dy <= 1; dy++) {
+                    for (int dz = -1; dz <= 1; dz++) {
+                        if (!isPosInAnyBox(cx, cy + dy, cz + dz, boxes)) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Checks whether a coordinate falls on an optimal 3x3 grid center inside [min..max]:
+     * min+1, min+4, min+7, ... plus max-1 for clean full-width coverage inside the frame.
+     */
+    private static boolean isGridAxisCenter(int coord, int min, int max) {
+        if (max - min < 2) {
+            return false;
+        }
+        if (coord < min + 1 || coord > max - 1) {
+            return false;
+        }
+        return ((coord - (min + 1)) % 3 == 0) || (coord == max - 1);
+    }
+
+    private static boolean isGridAligned3x3Center(
+            BlockPos center,
+            Direction face,
+            List<SchematicBounds.IntBox> boxes
+    ) {
+        int cx = center.getX();
+        int cy = center.getY();
+        int cz = center.getZ();
+
+        for (SchematicBounds.IntBox box : boxes) {
+            if (cx < box.minX() || cx > box.maxX()
+                    || cy < box.minY() || cy > box.maxY()
+                    || cz < box.minZ() || cz > box.maxZ()) {
+                continue;
+            }
+            return switch (face.getAxis()) {
+                case Y -> isGridAxisCenter(cx, box.minX(), box.maxX())
+                        && isGridAxisCenter(cz, box.minZ(), box.maxZ());
+                case Z -> isGridAxisCenter(cx, box.minX(), box.maxX())
+                        && isGridAxisCenter(cy, box.minY(), box.maxY());
+                case X -> isGridAxisCenter(cz, box.minZ(), box.maxZ())
+                        && isGridAxisCenter(cy, box.minY(), box.maxY());
+            };
+        }
+        return false;
+    }
+
+    private static List<Integer> buildAxisGridCenters(int min, int max) {
+        List<Integer> centers = new ArrayList<>();
+        if (max - min < 2) {
+            return centers;
+        }
+        int last = Integer.MIN_VALUE;
+        for (int c = min + 1; c <= max - 1; c += 3) {
+            centers.add(c);
+            last = c;
+        }
+        if (last != max - 1) {
+            centers.add(max - 1);
+        }
+        return centers;
+    }
+
     public static boolean isMineableBlock(
             MinecraftClient client,
             WorldSchematic schematicWorld,
@@ -47,6 +164,9 @@ public class SchematicScanner {
             AutoMineConfig config
     ) {
         if (client.world == null || schematicWorld == null) {
+            return false;
+        }
+        if (config.strictBounds && !isPosInAnyBox(pos.getX(), pos.getY(), pos.getZ(), bounds.getBoxes())) {
             return false;
         }
         BlockState state = client.world.getBlockState(pos);
@@ -58,9 +178,8 @@ public class SchematicScanner {
     }
 
     /**
-     * Performs a unified top-down scan across all loaded layers of the schematic,
-     * finding the highest unfinished layer Y, exact block count on that layer,
-     * and all pending orange layer boxes.
+     * Scans all active Litematica schematic boxes top-down.
+     * When strictBounds is enabled and no schematic placement frame is active, returns EMPTY.
      */
     public static LayerScanResult scanLayers(
             MinecraftClient client,
@@ -74,63 +193,81 @@ public class SchematicScanner {
             return LayerScanResult.EMPTY;
         }
 
+        List<SchematicBounds.IntBox> boxes = bounds.getBoxes();
+        if (boxes.isEmpty()) {
+            if (config.strictBounds) {
+                return LayerScanResult.EMPTY;
+            }
+            return scanFallbackAroundPlayer(client, schematicWorld, bounds, config, maxLayerYOverride, skippedPositions);
+        }
+
+        List<PendingLayerBox> pendingLayers = new ArrayList<>();
+        int activeLayerY = Integer.MIN_VALUE;
+        int activeLayerRemaining = 0;
+        int totalLayersRemaining = 0;
+        BlockPos.Mutable mutable = new BlockPos.Mutable();
+
+        int globalMaxY = Integer.MIN_VALUE;
+        int globalMinY = Integer.MAX_VALUE;
+        for (SchematicBounds.IntBox box : boxes) {
+            if (box.maxY() > globalMaxY) globalMaxY = box.maxY();
+            if (box.minY() < globalMinY) globalMinY = box.minY();
+        }
+
+        int startY = Math.min(globalMaxY, maxLayerYOverride);
+        for (int y = startY; y >= globalMinY; y--) {
+            int layerCount = 0;
+            List<SchematicBounds.IntBox> boxesWithBlocks = null;
+
+            for (SchematicBounds.IntBox box : boxes) {
+                if (y < box.minY() || y > box.maxY()) {
+                    continue;
+                }
+                int boxCount = countMineableInBoxLayer(
+                        client, schematicWorld, bounds, config, box, y, skippedPositions, mutable
+                );
+                if (boxCount > 0) {
+                    layerCount += boxCount;
+                    if (boxesWithBlocks == null) {
+                        boxesWithBlocks = new ArrayList<>();
+                    }
+                    boxesWithBlocks.add(box);
+                }
+            }
+
+            if (layerCount > 0 && boxesWithBlocks != null) {
+                totalLayersRemaining++;
+                boolean isActive = (activeLayerY == Integer.MIN_VALUE);
+                if (isActive) {
+                    activeLayerY = y;
+                    activeLayerRemaining = layerCount;
+                }
+                for (SchematicBounds.IntBox box : boxesWithBlocks) {
+                    pendingLayers.add(new PendingLayerBox(
+                            box.minX(), box.maxX(), box.minZ(), box.maxZ(), y, isActive
+                    ));
+                }
+            }
+        }
+
+        return new LayerScanResult(activeLayerY, activeLayerRemaining, totalLayersRemaining, pendingLayers);
+    }
+
+    private static LayerScanResult scanFallbackAroundPlayer(
+            MinecraftClient client,
+            WorldSchematic schematicWorld,
+            SchematicBounds bounds,
+            AutoMineConfig config,
+            int maxLayerYOverride,
+            Set<BlockPos> skippedPositions
+    ) {
         List<PendingLayerBox> pendingLayers = new ArrayList<>();
         int activeLayerY = Integer.MIN_VALUE;
         int activeLayerRemaining = 0;
         int totalLayersRemaining = 0;
 
-        List<SchematicBounds.IntBox> boxes = bounds.getBoxes();
-        BlockPos.Mutable mutable = new BlockPos.Mutable();
-
-        if (!boxes.isEmpty()) {
-            int globalMaxY = Integer.MIN_VALUE;
-            int globalMinY = Integer.MAX_VALUE;
-            for (SchematicBounds.IntBox box : boxes) {
-                if (box.maxY() > globalMaxY) globalMaxY = box.maxY();
-                if (box.minY() < globalMinY) globalMinY = box.minY();
-            }
-
-            int startY = Math.min(globalMaxY, maxLayerYOverride);
-            for (int y = startY; y >= globalMinY; y--) {
-                int layerCount = 0;
-                List<SchematicBounds.IntBox> boxesWithBlocks = null;
-
-                for (SchematicBounds.IntBox box : boxes) {
-                    if (y < box.minY() || y > box.maxY()) {
-                        continue;
-                    }
-                    int boxCount = countMineableInBoxLayer(
-                            client, schematicWorld, bounds, config, box, y, skippedPositions, mutable
-                    );
-                    if (boxCount > 0) {
-                        layerCount += boxCount;
-                        if (boxesWithBlocks == null) {
-                            boxesWithBlocks = new ArrayList<>();
-                        }
-                        boxesWithBlocks.add(box);
-                    }
-                }
-
-                if (layerCount > 0 && boxesWithBlocks != null) {
-                    totalLayersRemaining++;
-                    boolean isActive = (activeLayerY == Integer.MIN_VALUE);
-                    if (isActive) {
-                        activeLayerY = y;
-                        activeLayerRemaining = layerCount;
-                    }
-                    for (SchematicBounds.IntBox box : boxesWithBlocks) {
-                        pendingLayers.add(new PendingLayerBox(
-                                box.minX(), box.maxX(), box.minZ(), box.maxZ(), y, isActive
-                        ));
-                    }
-                }
-            }
-
-            return new LayerScanResult(activeLayerY, activeLayerRemaining, totalLayersRemaining, pendingLayers);
-        }
-
-        // Fallback when placement bounds are unavailable: scan cube around player top-down
         BlockPos origin = client.player.getBlockPos();
+        BlockPos.Mutable mutable = new BlockPos.Mutable();
         int horizRadius = 16;
         int topY = Math.min(origin.getY() + 10, maxLayerYOverride);
         int bottomY = origin.getY() - 10;
@@ -198,10 +335,11 @@ public class SchematicScanner {
     }
 
     /**
-     * Finds the nearest remaining block strictly on activeLayerY (when layerByLayer is true)
-     * so MovementController can walk the player into mining range.
+     * Finds the nearest valid 3x3 center strictly inside the Litematica schematic frame
+     * so the bot auto-walks straight to 3x3 centers instead of falling back to 1x1.
+     * Pass 1 checks exact 3x3 grid-aligned centers; Pass 2 checks any remaining 3x3 center.
      */
-    public static BlockPos findNearestWalkTarget(
+    public static BlockPos findNearest3x3CenterWalkTarget(
             MinecraftClient client,
             WorldSchematic schematicWorld,
             SchematicBounds bounds,
@@ -217,6 +355,167 @@ public class SchematicScanner {
             return null;
         }
 
+        List<SchematicBounds.IntBox> boxes = bounds.getBoxes();
+        if (boxes.isEmpty()) {
+            return null;
+        }
+
+        int minScoreNeeded = (config.mode == AutoMineConfig.MineMode.FORCE_3X3) ? 1 : config.min3x3Score;
+        double px = player.getX();
+        double py = player.getY();
+        double pz = player.getZ();
+
+        BlockPos bestAligned = null;
+        double bestAlignedDistSq = Double.MAX_VALUE;
+
+        BlockPos bestAny = null;
+        double bestAnyDistSq = Double.MAX_VALUE;
+
+        // Pass 1: Fast scan of exact 3x3 grid-aligned centers inside each schematic box
+        for (SchematicBounds.IntBox box : boxes) {
+            int minY = config.layerByLayer ? activeLayerY : box.minY();
+            int maxY = config.layerByLayer ? activeLayerY : box.maxY();
+            if (minY > box.maxY() || maxY < box.minY()) {
+                continue;
+            }
+            int clampedMinY = Math.max(minY, box.minY());
+            int clampedMaxY = Math.min(maxY, box.maxY());
+
+            List<Integer> xCenters = buildAxisGridCenters(box.minX(), box.maxX());
+            List<Integer> zCenters = buildAxisGridCenters(box.minZ(), box.maxZ());
+            if (xCenters.isEmpty() || zCenters.isEmpty()) {
+                continue;
+            }
+
+            for (int y = clampedMaxY; y >= clampedMinY; y--) {
+                for (int cx : xCenters) {
+                    int chunkX = cx >> 4;
+                    for (int cz : zCenters) {
+                        if (!client.world.getChunkManager().isChunkLoaded(chunkX, cz >> 4)) {
+                            continue;
+                        }
+                        double dx = (cx + 0.5) - px;
+                        double dy = (y + 0.5) - py;
+                        double dz = (cz + 0.5) - pz;
+                        double distSq = config.layerByLayer ? (dx * dx + dz * dz) : (dx * dx + dy * dy + dz * dz);
+                        if (distSq >= bestAlignedDistSq) {
+                            continue;
+                        }
+
+                        BlockPos pos = new BlockPos(cx, y, cz);
+                        if (skippedPositions.contains(pos)
+                                || !isMineableBlock(client, schematicWorld, pos, bounds, config)) {
+                            continue;
+                        }
+                        if (hasValid3x3Plane(client, schematicWorld, pos, bounds, config, minScoreNeeded)) {
+                            bestAlignedDistSq = distSq;
+                            bestAligned = pos;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (bestAligned != null) {
+            return bestAligned;
+        }
+
+        // Pass 2: Any non-grid 3x3 center strictly inside the schematic frame
+        BlockPos.Mutable mutable = new BlockPos.Mutable();
+        for (SchematicBounds.IntBox box : boxes) {
+            int minY = config.layerByLayer ? activeLayerY : box.minY();
+            int maxY = config.layerByLayer ? activeLayerY : box.maxY();
+            if (minY > box.maxY() || maxY < box.minY()) {
+                continue;
+            }
+            int clampedMinY = Math.max(minY, box.minY());
+            int clampedMaxY = Math.min(maxY, box.maxY());
+
+            for (int y = clampedMaxY; y >= clampedMinY; y--) {
+                for (int x = box.minX(); x <= box.maxX(); x++) {
+                    int chunkX = x >> 4;
+                    for (int z = box.minZ(); z <= box.maxZ(); z++) {
+                        if (!client.world.getChunkManager().isChunkLoaded(chunkX, z >> 4)) {
+                            continue;
+                        }
+                        double dx = (x + 0.5) - px;
+                        double dy = (y + 0.5) - py;
+                        double dz = (z + 0.5) - pz;
+                        double distSq = config.layerByLayer ? (dx * dx + dz * dz) : (dx * dx + dy * dy + dz * dz);
+                        if (distSq >= bestAnyDistSq) {
+                            continue;
+                        }
+
+                        mutable.set(x, y, z);
+                        if (skippedPositions.contains(mutable)
+                                || !isMineableBlock(client, schematicWorld, mutable, bounds, config)) {
+                            continue;
+                        }
+                        BlockPos imm = mutable.toImmutable();
+                        if (hasValid3x3Plane(client, schematicWorld, imm, bounds, config, minScoreNeeded)) {
+                            bestAnyDistSq = distSq;
+                            bestAny = imm;
+                        }
+                    }
+                }
+            }
+        }
+
+        return bestAny;
+    }
+
+    private static boolean hasValid3x3Plane(
+            MinecraftClient client,
+            WorldSchematic schematicWorld,
+            BlockPos center,
+            SchematicBounds bounds,
+            AutoMineConfig config,
+            int minScoreNeeded
+    ) {
+        List<SchematicBounds.IntBox> boxes = bounds.getBoxes();
+        if (config.layerByLayer) {
+            return is3x3PlaneInsideBounds(center, Direction.UP, boxes, config.strictBounds)
+                    && Area3x3Calculator.evaluate3x3Center(
+                            client, schematicWorld, center, Direction.UP, bounds, config
+                    ) >= minScoreNeeded;
+        }
+        Direction[] axes = {Direction.UP, Direction.NORTH, Direction.EAST};
+        for (Direction face : axes) {
+            if (is3x3PlaneInsideBounds(center, face, boxes, config.strictBounds)
+                    && Area3x3Calculator.evaluate3x3Center(
+                            client, schematicWorld, center, face, bounds, config
+                    ) >= minScoreNeeded) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Finds the nearest remaining 1x1 block strictly inside the schematic frame
+     * (used only after all 3x3 centers on the active layer are finished).
+     */
+    public static BlockPos findNearest1x1WalkTarget(
+            MinecraftClient client,
+            WorldSchematic schematicWorld,
+            SchematicBounds bounds,
+            AutoMineConfig config,
+            int activeLayerY,
+            Set<BlockPos> skippedPositions
+    ) {
+        ClientPlayerEntity player = client.player;
+        if (player == null || client.world == null || schematicWorld == null) {
+            return null;
+        }
+        if (config.layerByLayer && activeLayerY == Integer.MIN_VALUE) {
+            return null;
+        }
+
+        List<SchematicBounds.IntBox> boxes = bounds.getBoxes();
+        if (boxes.isEmpty() && config.strictBounds) {
+            return null;
+        }
+
         double px = player.getX();
         double py = player.getY();
         double pz = player.getZ();
@@ -225,7 +524,6 @@ public class SchematicScanner {
         double bestDistSq = Double.MAX_VALUE;
         BlockPos.Mutable mutable = new BlockPos.Mutable();
 
-        List<SchematicBounds.IntBox> boxes = bounds.getBoxes();
         if (!boxes.isEmpty()) {
             for (SchematicBounds.IntBox box : boxes) {
                 int minY = config.layerByLayer ? activeLayerY : box.minY();
@@ -292,11 +590,8 @@ public class SchematicScanner {
     }
 
     /**
-     * Selects the best reachable block to mine.
-     * In layer-by-layer mode:
-     *  - Strictly locked to y == activeLayerY (never touches Y - 1).
-     *  - 3x3 swings are restricted to UP/DOWN faces so the 3x3 plane stays flat on activeLayerY.
-     *  - Avoids breaking the block directly under the player's feet until surrounding blocks are cleared.
+     * Selects the best reachable block inside the Litematica schematic frame.
+     * When allow1x1Fallback is false, ONLY returns valid 3x3 centers (grid-aligned first).
      */
     public static MiningTarget findBestTarget(
             MinecraftClient client,
@@ -304,10 +599,15 @@ public class SchematicScanner {
             SchematicBounds bounds,
             AutoMineConfig config,
             int activeLayerY,
-            Set<BlockPos> skippedPositions
+            Set<BlockPos> skippedPositions,
+            boolean allow1x1Fallback
     ) {
         ClientPlayerEntity player = client.player;
         if (player == null || client.world == null || schematicWorld == null) {
+            return null;
+        }
+        List<SchematicBounds.IntBox> boxes = bounds.getBoxes();
+        if (config.strictBounds && boxes.isEmpty()) {
             return null;
         }
         if (config.layerByLayer && activeLayerY == Integer.MIN_VALUE) {
@@ -325,11 +625,12 @@ public class SchematicScanner {
 
         boolean has3x3Pick = ToolManager.find3x3PickaxeSlot(player, config) != -1;
         boolean allow3x3 = has3x3Pick && config.mode != AutoMineConfig.MineMode.FORCE_1X1;
-        boolean allow1x1 = config.mode != AutoMineConfig.MineMode.FORCE_3X3;
+        boolean allow1x1 = allow1x1Fallback && config.mode != AutoMineConfig.MineMode.FORCE_3X3;
         int minScoreNeeded = (config.mode == AutoMineConfig.MineMode.FORCE_3X3) ? 1 : config.min3x3Score;
 
         MiningTarget best3x3 = null;
         boolean best3x3BreaksFooting = true;
+        boolean best3x3Aligned = false;
         double best3x3HorizDistSq = Double.MAX_VALUE;
 
         MiningTarget best1x1 = null;
@@ -368,7 +669,9 @@ public class SchematicScanner {
                         boolean isVerticalFace = face.getAxis() == Direction.Axis.Y;
                         boolean faceSafeFor3x3 = !config.layerByLayer || isVerticalFace;
 
-                        if (allow3x3 && faceSafeFor3x3) {
+                        if (allow3x3
+                                && faceSafeFor3x3
+                                && is3x3PlaneInsideBounds(candidate, face, boxes, config.strictBounds)) {
                             int score = Area3x3Calculator.evaluate3x3Center(
                                     client, schematicWorld, candidate, face, bounds, config
                             );
@@ -377,12 +680,15 @@ public class SchematicScanner {
                                         && candidate.getY() == footingPos.getY()
                                         && Math.abs(candidate.getX() - footingPos.getX()) <= 1
                                         && Math.abs(candidate.getZ() - footingPos.getZ()) <= 1;
+                                boolean aligned = isGridAligned3x3Center(candidate, face, boxes);
 
                                 boolean isBetter = false;
                                 if (best3x3 == null) {
                                     isBetter = true;
                                 } else if (breaksFooting != best3x3BreaksFooting) {
                                     isBetter = !breaksFooting;
+                                } else if (aligned != best3x3Aligned) {
+                                    isBetter = aligned;
                                 } else if (score != best3x3.score()) {
                                     isBetter = score > best3x3.score();
                                 } else if (y != best3x3.pos().getY()) {
@@ -394,6 +700,7 @@ public class SchematicScanner {
                                 if (isBetter) {
                                     best3x3 = new MiningTarget(candidate, face, true, score);
                                     best3x3BreaksFooting = breaksFooting;
+                                    best3x3Aligned = aligned;
                                     best3x3HorizDistSq = horizDistSq;
                                 }
                             }
@@ -442,6 +749,9 @@ public class SchematicScanner {
         if (target == null || client.player == null || client.world == null) {
             return false;
         }
+        if (config.strictBounds && !bounds.hasBounds()) {
+            return false;
+        }
         if (skippedPositions.contains(target.pos())) {
             return false;
         }
@@ -457,6 +767,9 @@ public class SchematicScanner {
             return false;
         }
         if (target.use3x3()) {
+            if (!is3x3PlaneInsideBounds(target.pos(), target.hitSide(), bounds.getBoxes(), config.strictBounds)) {
+                return false;
+            }
             int score = Area3x3Calculator.evaluate3x3Center(
                     client, schematicWorld, target.pos(), target.hitSide(), bounds, config
             );
