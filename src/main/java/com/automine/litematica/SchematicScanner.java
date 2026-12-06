@@ -1,6 +1,7 @@
 package com.automine.litematica;
 
 import fi.dy.masa.litematica.world.WorldSchematic;
+import net.minecraft.block.BlockState;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.network.ClientPlayerEntity;
 import net.minecraft.util.math.BlockPos;
@@ -8,12 +9,15 @@ import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.Vec3d;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Set;
 
 /**
- * Scans blocks against the Litematica schematic strictly layer-by-layer (top-down),
- * finds out-of-reach walk targets on the active layer, and collects pending layer
- * bounding rectangles for orange outline rendering.
+ * Top-down layer-by-layer scanner for Litematica schematics.
+ * Guarantees 100% completion of activeLayerY before moving down to Y - 1,
+ * preserves player footing while clearing horizontal 3x3 planes, and builds
+ * pending layer boxes for orange outline rendering.
  */
 public class SchematicScanner {
 
@@ -21,21 +25,59 @@ public class SchematicScanner {
 
     public record PendingLayerBox(int minX, int maxX, int minZ, int maxZ, int y, boolean active) {}
 
+    public record LayerScanResult(
+            int activeLayerY,
+            int activeLayerRemaining,
+            int totalLayersRemaining,
+            List<PendingLayerBox> pendingLayers
+    ) {
+        public static final LayerScanResult EMPTY =
+                new LayerScanResult(Integer.MIN_VALUE, 0, 0, Collections.emptyList());
+    }
+
     /**
-     * Returns all (box, Y) layers inside loaded chunks that still have at least one
-     * clearable block, ordered from highest Y down to lowest Y.
+     * Checks whether a block needs clearing, is breakable (hardness >= 0),
+     * and is not adjacent to lava.
      */
-    public static List<PendingLayerBox> findPendingLayerBoxes(
+    public static boolean isMineableBlock(
+            MinecraftClient client,
+            WorldSchematic schematicWorld,
+            BlockPos pos,
+            SchematicBounds bounds,
+            AutoMineConfig config
+    ) {
+        if (client.world == null || schematicWorld == null) {
+            return false;
+        }
+        BlockState state = client.world.getBlockState(pos);
+        if (state.isAir() || state.getHardness(client.world, pos) < 0.0f) {
+            return false;
+        }
+        return Area3x3Calculator.needsClearing(client, schematicWorld, pos, bounds, config)
+                && !Area3x3Calculator.isAdjacentToLava(client, pos);
+    }
+
+    /**
+     * Performs a unified top-down scan across all loaded layers of the schematic,
+     * finding the highest unfinished layer Y, exact block count on that layer,
+     * and all pending orange layer boxes.
+     */
+    public static LayerScanResult scanLayers(
             MinecraftClient client,
             WorldSchematic schematicWorld,
             SchematicBounds bounds,
             AutoMineConfig config,
-            int activeLayerY
+            int maxLayerYOverride,
+            Set<BlockPos> skippedPositions
     ) {
-        List<PendingLayerBox> result = new ArrayList<>();
         if (client.player == null || client.world == null || schematicWorld == null) {
-            return result;
+            return LayerScanResult.EMPTY;
         }
+
+        List<PendingLayerBox> pendingLayers = new ArrayList<>();
+        int activeLayerY = Integer.MIN_VALUE;
+        int activeLayerRemaining = 0;
+        int totalLayersRemaining = 0;
 
         List<SchematicBounds.IntBox> boxes = bounds.getBoxes();
         BlockPos.Mutable mutable = new BlockPos.Mutable();
@@ -48,36 +90,64 @@ public class SchematicScanner {
                 if (box.minY() < globalMinY) globalMinY = box.minY();
             }
 
-            for (int y = globalMaxY; y >= globalMinY; y--) {
+            int startY = Math.min(globalMaxY, maxLayerYOverride);
+            for (int y = startY; y >= globalMinY; y--) {
+                int layerCount = 0;
+                List<SchematicBounds.IntBox> boxesWithBlocks = null;
+
                 for (SchematicBounds.IntBox box : boxes) {
                     if (y < box.minY() || y > box.maxY()) {
                         continue;
                     }
-                    if (layerHasClearableBlock(client, schematicWorld, bounds, config, box, y, mutable)) {
-                        boolean isActive = (activeLayerY != Integer.MIN_VALUE && y == activeLayerY)
-                                || (activeLayerY == Integer.MIN_VALUE && result.isEmpty());
-                        result.add(new PendingLayerBox(box.minX(), box.maxX(), box.minZ(), box.maxZ(), y, isActive));
+                    int boxCount = countMineableInBoxLayer(
+                            client, schematicWorld, bounds, config, box, y, skippedPositions, mutable
+                    );
+                    if (boxCount > 0) {
+                        layerCount += boxCount;
+                        if (boxesWithBlocks == null) {
+                            boxesWithBlocks = new ArrayList<>();
+                        }
+                        boxesWithBlocks.add(box);
+                    }
+                }
+
+                if (layerCount > 0 && boxesWithBlocks != null) {
+                    totalLayersRemaining++;
+                    boolean isActive = (activeLayerY == Integer.MIN_VALUE);
+                    if (isActive) {
+                        activeLayerY = y;
+                        activeLayerRemaining = layerCount;
+                    }
+                    for (SchematicBounds.IntBox box : boxesWithBlocks) {
+                        pendingLayers.add(new PendingLayerBox(
+                                box.minX(), box.maxX(), box.minZ(), box.maxZ(), y, isActive
+                        ));
                     }
                 }
             }
-            return result;
+
+            return new LayerScanResult(activeLayerY, activeLayerRemaining, totalLayersRemaining, pendingLayers);
         }
 
-        // Fallback if placement bounds are unavailable: scan nearby cube
+        // Fallback when placement bounds are unavailable: scan cube around player top-down
         BlockPos origin = client.player.getBlockPos();
-        int r = 12;
-        for (int y = origin.getY() + 8; y >= origin.getY() - 8; y--) {
+        int horizRadius = 16;
+        int topY = Math.min(origin.getY() + 10, maxLayerYOverride);
+        int bottomY = origin.getY() - 10;
+
+        for (int y = topY; y >= bottomY; y--) {
+            int count = 0;
             int minX = Integer.MAX_VALUE, maxX = Integer.MIN_VALUE;
             int minZ = Integer.MAX_VALUE, maxZ = Integer.MIN_VALUE;
-            boolean found = false;
-            for (int dx = -r; dx <= r; dx++) {
-                for (int dz = -r; dz <= r; dz++) {
+
+            for (int dx = -horizRadius; dx <= horizRadius; dx++) {
+                for (int dz = -horizRadius; dz <= horizRadius; dz++) {
                     int bx = origin.getX() + dx;
                     int bz = origin.getZ() + dz;
                     mutable.set(bx, y, bz);
-                    if (Area3x3Calculator.needsClearing(client, schematicWorld, mutable, bounds, config)
-                            && !Area3x3Calculator.isAdjacentToLava(client, mutable)) {
-                        found = true;
+                    if (!skippedPositions.contains(mutable)
+                            && isMineableBlock(client, schematicWorld, mutable, bounds, config)) {
+                        count++;
                         if (bx < minX) minX = bx;
                         if (bx > maxX) maxX = bx;
                         if (bz < minZ) minZ = bz;
@@ -85,25 +155,32 @@ public class SchematicScanner {
                     }
                 }
             }
-            if (found) {
-                boolean isActive = (activeLayerY != Integer.MIN_VALUE && y == activeLayerY)
-                        || (activeLayerY == Integer.MIN_VALUE && result.isEmpty());
-                result.add(new PendingLayerBox(minX, maxX, minZ, maxZ, y, isActive));
+
+            if (count > 0) {
+                totalLayersRemaining++;
+                boolean isActive = (activeLayerY == Integer.MIN_VALUE);
+                if (isActive) {
+                    activeLayerY = y;
+                    activeLayerRemaining = count;
+                }
+                pendingLayers.add(new PendingLayerBox(minX, maxX, minZ, maxZ, y, isActive));
             }
         }
 
-        return result;
+        return new LayerScanResult(activeLayerY, activeLayerRemaining, totalLayersRemaining, pendingLayers);
     }
 
-    private static boolean layerHasClearableBlock(
+    private static int countMineableInBoxLayer(
             MinecraftClient client,
             WorldSchematic schematicWorld,
             SchematicBounds bounds,
             AutoMineConfig config,
             SchematicBounds.IntBox box,
             int y,
+            Set<BlockPos> skippedPositions,
             BlockPos.Mutable mutable
     ) {
+        int count = 0;
         for (int x = box.minX(); x <= box.maxX(); x++) {
             int chunkX = x >> 4;
             for (int z = box.minZ(); z <= box.maxZ(); z++) {
@@ -111,73 +188,17 @@ public class SchematicScanner {
                     continue;
                 }
                 mutable.set(x, y, z);
-                if (Area3x3Calculator.needsClearing(client, schematicWorld, mutable, bounds, config)
-                        && !Area3x3Calculator.isAdjacentToLava(client, mutable)) {
-                    return true;
+                if (!skippedPositions.contains(mutable)
+                        && isMineableBlock(client, schematicWorld, mutable, bounds, config)) {
+                    count++;
                 }
             }
         }
-        return false;
+        return count;
     }
 
     /**
-     * Scans active schematic bounding boxes from highest Y down to lowest Y and returns
-     * the highest Y layer that still contains at least one safe, clearable block.
-     */
-    public static int findHighestActiveLayerY(
-            MinecraftClient client,
-            WorldSchematic schematicWorld,
-            SchematicBounds bounds,
-            AutoMineConfig config
-    ) {
-        if (client.player == null || client.world == null) {
-            return Integer.MIN_VALUE;
-        }
-
-        List<SchematicBounds.IntBox> boxes = bounds.getBoxes();
-        BlockPos.Mutable mutable = new BlockPos.Mutable();
-
-        if (!boxes.isEmpty()) {
-            int globalMaxY = Integer.MIN_VALUE;
-            int globalMinY = Integer.MAX_VALUE;
-            for (SchematicBounds.IntBox box : boxes) {
-                if (box.maxY() > globalMaxY) globalMaxY = box.maxY();
-                if (box.minY() < globalMinY) globalMinY = box.minY();
-            }
-
-            for (int y = globalMaxY; y >= globalMinY; y--) {
-                for (SchematicBounds.IntBox box : boxes) {
-                    if (y < box.minY() || y > box.maxY()) {
-                        continue;
-                    }
-                    if (layerHasClearableBlock(client, schematicWorld, bounds, config, box, y, mutable)) {
-                        return y;
-                    }
-                }
-            }
-            return Integer.MIN_VALUE;
-        }
-
-        BlockPos origin = client.player.getBlockPos();
-        int horizRadius = 16;
-        int vertRadius = 10;
-        for (int y = origin.getY() + vertRadius; y >= origin.getY() - vertRadius; y--) {
-            for (int dx = -horizRadius; dx <= horizRadius; dx++) {
-                for (int dz = -horizRadius; dz <= horizRadius; dz++) {
-                    mutable.set(origin.getX() + dx, y, origin.getZ() + dz);
-                    if (Area3x3Calculator.needsClearing(client, schematicWorld, mutable, bounds, config)
-                            && !Area3x3Calculator.isAdjacentToLava(client, mutable)) {
-                        return y;
-                    }
-                }
-            }
-        }
-
-        return Integer.MIN_VALUE;
-    }
-
-    /**
-     * Finds the nearest clearable block (on activeLayerY when layerByLayer is enabled)
+     * Finds the nearest remaining block strictly on activeLayerY (when layerByLayer is true)
      * so MovementController can walk the player into mining range.
      */
     public static BlockPos findNearestWalkTarget(
@@ -185,10 +206,11 @@ public class SchematicScanner {
             WorldSchematic schematicWorld,
             SchematicBounds bounds,
             AutoMineConfig config,
-            int activeLayerY
+            int activeLayerY,
+            Set<BlockPos> skippedPositions
     ) {
         ClientPlayerEntity player = client.player;
-        if (player == null || client.world == null) {
+        if (player == null || client.world == null || schematicWorld == null) {
             return null;
         }
         if (config.layerByLayer && activeLayerY == Integer.MIN_VALUE) {
@@ -224,13 +246,13 @@ public class SchematicScanner {
                             double dx = (x + 0.5) - px;
                             double dy = (y + 0.5) - py;
                             double dz = (z + 0.5) - pz;
-                            double distSq = dx * dx + dy * dy + dz * dz;
+                            double distSq = config.layerByLayer ? (dx * dx + dz * dz) : (dx * dx + dy * dy + dz * dz);
                             if (distSq >= bestDistSq) {
                                 continue;
                             }
                             mutable.set(x, y, z);
-                            if (Area3x3Calculator.needsClearing(client, schematicWorld, mutable, bounds, config)
-                                    && !Area3x3Calculator.isAdjacentToLava(client, mutable)) {
+                            if (!skippedPositions.contains(mutable)
+                                    && isMineableBlock(client, schematicWorld, mutable, bounds, config)) {
                                 bestDistSq = distSq;
                                 bestPos = mutable.toImmutable();
                             }
@@ -253,13 +275,13 @@ public class SchematicScanner {
                     double ddx = (bx + 0.5) - px;
                     double ddy = (y + 0.5) - py;
                     double ddz = (bz + 0.5) - pz;
-                    double distSq = ddx * ddx + ddy * ddy + ddz * ddz;
+                    double distSq = config.layerByLayer ? (ddx * ddx + ddz * ddz) : (ddx * ddx + ddy * ddy + ddz * ddz);
                     if (distSq >= bestDistSq) {
                         continue;
                     }
                     mutable.set(bx, y, bz);
-                    if (Area3x3Calculator.needsClearing(client, schematicWorld, mutable, bounds, config)
-                            && !Area3x3Calculator.isAdjacentToLava(client, mutable)) {
+                    if (!skippedPositions.contains(mutable)
+                            && isMineableBlock(client, schematicWorld, mutable, bounds, config)) {
                         bestDistSq = distSq;
                         bestPos = mutable.toImmutable();
                     }
@@ -269,93 +291,135 @@ public class SchematicScanner {
         return bestPos;
     }
 
+    /**
+     * Selects the best reachable block to mine.
+     * In layer-by-layer mode:
+     *  - Strictly locked to y == activeLayerY (never touches Y - 1).
+     *  - 3x3 swings are restricted to UP/DOWN faces so the 3x3 plane stays flat on activeLayerY.
+     *  - Avoids breaking the block directly under the player's feet until surrounding blocks are cleared.
+     */
     public static MiningTarget findBestTarget(
             MinecraftClient client,
             WorldSchematic schematicWorld,
             SchematicBounds bounds,
             AutoMineConfig config,
-            int activeLayerY
+            int activeLayerY,
+            Set<BlockPos> skippedPositions
     ) {
         ClientPlayerEntity player = client.player;
-        if (player == null || client.world == null) {
+        if (player == null || client.world == null || schematicWorld == null) {
             return null;
         }
-
         if (config.layerByLayer && activeLayerY == Integer.MIN_VALUE) {
             return null;
         }
 
         Vec3d eyePos = player.getEyePos();
         BlockPos origin = player.getBlockPos();
-        int radius = (int) Math.ceil(config.maxReach);
+        BlockPos footingPos = BlockPos.ofFloored(player.getX(), player.getY() - 0.1, player.getZ());
+        int radius = (int) Math.ceil(config.maxReach) + 1;
 
-        if (config.layerByLayer && Math.abs(activeLayerY + 0.5 - eyePos.y) > config.maxReach + 1.0) {
+        if (config.layerByLayer && Math.abs((activeLayerY + 0.5) - eyePos.y) > config.maxReach + 1.25) {
             return null;
         }
 
         boolean has3x3Pick = ToolManager.find3x3PickaxeSlot(player, config) != -1;
         boolean allow3x3 = has3x3Pick && config.mode != AutoMineConfig.MineMode.FORCE_1X1;
         boolean allow1x1 = config.mode != AutoMineConfig.MineMode.FORCE_3X3;
+        int minScoreNeeded = (config.mode == AutoMineConfig.MineMode.FORCE_3X3) ? 1 : config.min3x3Score;
 
         MiningTarget best3x3 = null;
-        double best3x3DistSq = Double.MAX_VALUE;
+        boolean best3x3BreaksFooting = true;
+        double best3x3HorizDistSq = Double.MAX_VALUE;
 
         MiningTarget best1x1 = null;
+        boolean best1x1BreaksFooting = true;
+        boolean best1x1TopFace = false;
         int best1x1Y = Integer.MIN_VALUE;
-        double best1x1DistSq = Double.MAX_VALUE;
-
-        int minScoreNeeded = (config.mode == AutoMineConfig.MineMode.FORCE_3X3) ? 1 : config.min3x3Score;
+        double best1x1HorizDistSq = Double.MAX_VALUE;
 
         int minY = config.layerByLayer ? activeLayerY : origin.getY() - radius;
         int maxY = config.layerByLayer ? activeLayerY : origin.getY() + radius;
+        double coarseReachSq = (config.maxReach + 0.85) * (config.maxReach + 0.85);
 
         for (int y = maxY; y >= minY; y--) {
             for (int dx = -radius; dx <= radius; dx++) {
                 for (int dz = -radius; dz <= radius; dz++) {
                     BlockPos candidate = new BlockPos(origin.getX() + dx, y, origin.getZ() + dz);
-                    double distSq = eyePos.squaredDistanceTo(Vec3d.ofCenter(candidate));
-                    if (distSq > config.maxReach * config.maxReach) {
+                    if (skippedPositions.contains(candidate)) {
+                        continue;
+                    }
+                    if (eyePos.squaredDistanceTo(Vec3d.ofCenter(candidate)) > coarseReachSq) {
+                        continue;
+                    }
+                    if (!isMineableBlock(client, schematicWorld, candidate, bounds, config)) {
                         continue;
                     }
 
-                    if (!Area3x3Calculator.needsClearing(client, schematicWorld, candidate, bounds, config)) {
-                        continue;
-                    }
-                    if (Area3x3Calculator.isAdjacentToLava(client, candidate)) {
-                        continue;
-                    }
+                    double hdx = (candidate.getX() + 0.5) - player.getX();
+                    double hdz = (candidate.getZ() + 0.5) - player.getZ();
+                    double horizDistSq = hdx * hdx + hdz * hdz;
 
                     for (Direction face : Direction.values()) {
                         if (!RotationController.canSeeFace(client, candidate, face, config.maxReach)) {
                             continue;
                         }
 
-                        boolean faceSafeFor3x3 = !config.layerByLayer || face.getAxis() == Direction.Axis.Y;
+                        boolean isVerticalFace = face.getAxis() == Direction.Axis.Y;
+                        boolean faceSafeFor3x3 = !config.layerByLayer || isVerticalFace;
 
                         if (allow3x3 && faceSafeFor3x3) {
                             int score = Area3x3Calculator.evaluate3x3Center(
                                     client, schematicWorld, candidate, face, bounds, config
                             );
                             if (score >= minScoreNeeded) {
-                                boolean isBetter = best3x3 == null
-                                        || score > best3x3.score()
-                                        || (score == best3x3.score() && y > best3x3.pos().getY())
-                                        || (score == best3x3.score()
-                                            && y == best3x3.pos().getY()
-                                            && distSq < best3x3DistSq);
+                                boolean breaksFooting = isVerticalFace
+                                        && candidate.getY() == footingPos.getY()
+                                        && Math.abs(candidate.getX() - footingPos.getX()) <= 1
+                                        && Math.abs(candidate.getZ() - footingPos.getZ()) <= 1;
+
+                                boolean isBetter = false;
+                                if (best3x3 == null) {
+                                    isBetter = true;
+                                } else if (breaksFooting != best3x3BreaksFooting) {
+                                    isBetter = !breaksFooting;
+                                } else if (score != best3x3.score()) {
+                                    isBetter = score > best3x3.score();
+                                } else if (y != best3x3.pos().getY()) {
+                                    isBetter = y > best3x3.pos().getY();
+                                } else if (horizDistSq < best3x3HorizDistSq) {
+                                    isBetter = true;
+                                }
 
                                 if (isBetter) {
                                     best3x3 = new MiningTarget(candidate, face, true, score);
-                                    best3x3DistSq = distSq;
+                                    best3x3BreaksFooting = breaksFooting;
+                                    best3x3HorizDistSq = horizDistSq;
                                 }
                             }
                         }
 
                         if (allow1x1) {
-                            if (best1x1 == null || y > best1x1Y || (y == best1x1Y && distSq < best1x1DistSq)) {
+                            boolean breaksFooting = candidate.equals(footingPos);
+                            boolean isBetter = false;
+                            if (best1x1 == null) {
+                                isBetter = true;
+                            } else if (breaksFooting != best1x1BreaksFooting) {
+                                isBetter = !breaksFooting;
+                            } else if (y != best1x1Y) {
+                                isBetter = y > best1x1Y;
+                            } else if (config.layerByLayer && isVerticalFace != best1x1TopFace) {
+                                isBetter = isVerticalFace;
+                            } else if (horizDistSq < best1x1HorizDistSq) {
+                                isBetter = true;
+                            }
+
+                            if (isBetter) {
                                 best1x1 = new MiningTarget(candidate, face, false, 1);
+                                best1x1BreaksFooting = breaksFooting;
+                                best1x1TopFace = isVerticalFace;
                                 best1x1Y = y;
-                                best1x1DistSq = distSq;
+                                best1x1HorizDistSq = horizDistSq;
                             }
                         }
                     }
@@ -363,10 +427,7 @@ public class SchematicScanner {
             }
         }
 
-        if (best3x3 != null) {
-            return best3x3;
-        }
-        return best1x1;
+        return best3x3 != null ? best3x3 : best1x1;
     }
 
     public static boolean isTargetStillValid(
@@ -375,9 +436,13 @@ public class SchematicScanner {
             SchematicBounds bounds,
             AutoMineConfig config,
             MiningTarget target,
-            int activeLayerY
+            int activeLayerY,
+            Set<BlockPos> skippedPositions
     ) {
         if (target == null || client.player == null || client.world == null) {
+            return false;
+        }
+        if (skippedPositions.contains(target.pos())) {
             return false;
         }
         if (config.layerByLayer) {
@@ -398,7 +463,6 @@ public class SchematicScanner {
             int minNeeded = (config.mode == AutoMineConfig.MineMode.FORCE_3X3) ? 1 : config.min3x3Score;
             return score >= minNeeded;
         }
-        return Area3x3Calculator.needsClearing(client, schematicWorld, target.pos(), bounds, config)
-                && !Area3x3Calculator.isAdjacentToLava(client, target.pos());
+        return isMineableBlock(client, schematicWorld, target.pos(), bounds, config);
     }
 }
