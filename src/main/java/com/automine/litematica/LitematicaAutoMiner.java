@@ -18,6 +18,7 @@ import net.minecraft.text.Text;
 import net.minecraft.util.Identifier;
 import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.Vec3d;
 import org.lwjgl.glfw.GLFW;
 
@@ -30,8 +31,9 @@ import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * Fabric Client Mod for Minecraft 1.21.11
- * Hard-locked inside active Litematica regions (Schematic Placement or Area Selection),
- * prioritizes 3x3 grid centers, auto-walks into the region, and renders orange layer outlines.
+ * Mines front-only 3x3 centers strictly inside Litematica frames,
+ * clears 3-block layer bands cleanly, and automatically digs down
+ * to the next layer once the current layer is 100% cleared.
  */
 public class LitematicaAutoMiner implements ClientModInitializer {
 
@@ -57,7 +59,10 @@ public class LitematicaAutoMiner implements ClientModInitializer {
 
     private boolean openHubNextTick = false;
     private boolean holdingAttack = false;
+    private boolean descendingToNextLayer = false;
+    private boolean needsPitchLeveling = false;
     private int activeLayerY = Integer.MIN_VALUE;
+    private int activeBandBottomY = Integer.MIN_VALUE;
     private int activeLayerRemaining = 0;
     private int totalLayersRemaining = 0;
     private int maxLayerYOverride = Integer.MAX_VALUE;
@@ -105,6 +110,8 @@ public class LitematicaAutoMiner implements ClientModInitializer {
                     currentTarget = null;
                     currentWalkTarget = null;
                     walkingTo3x3Center = false;
+                    descendingToNextLayer = false;
+                    needsPitchLeveling = false;
                     scanRefreshTicks = 0;
                     resetStuckTracker();
                     if (!config.enabled) {
@@ -119,13 +126,30 @@ public class LitematicaAutoMiner implements ClientModInitializer {
         );
     }
 
+    private boolean shouldUse3x3Bands(MinecraftClient client) {
+        if (!config.layerByLayer || config.mode == AutoMineConfig.MineMode.FORCE_1X1) {
+            return false;
+        }
+        return client.player != null && ToolManager.find3x3PickaxeSlot(client.player, config) != -1;
+    }
+
+    private String formatBandLabel() {
+        if (activeLayerY == Integer.MIN_VALUE) {
+            return "Xong";
+        }
+        if (activeBandBottomY != Integer.MIN_VALUE && activeBandBottomY < activeLayerY) {
+            return "Y=" + activeLayerY + ".." + activeBandBottomY;
+        }
+        return "Y=" + activeLayerY;
+    }
+
     private String buildLiveStatusText(MinecraftClient client) {
         if (!schematicBounds.hasBounds()) {
             return "Chua thay khung Litematica (bat Placement/Area)";
         }
         String layerText = activeLayerY == Integer.MIN_VALUE
                 ? "Xong"
-                : ("Y=" + activeLayerY + " (con " + activeLayerRemaining + ")");
+                : (formatBandLabel() + " (con " + activeLayerRemaining + ")");
         int detected = client.player != null
                 ? ToolManager.find3x3PickaxeSlot(client.player, config)
                 : -1;
@@ -139,6 +163,8 @@ public class LitematicaAutoMiner implements ClientModInitializer {
         currentTarget = null;
         currentWalkTarget = null;
         walkingTo3x3Center = false;
+        descendingToNextLayer = false;
+        needsPitchLeveling = false;
         resetStuckTracker();
         scanRefreshTicks = 0;
         schematicBounds.forceRefresh();
@@ -148,11 +174,15 @@ public class LitematicaAutoMiner implements ClientModInitializer {
 
     private void refreshLayerState(MinecraftClient client, WorldSchematic schematicWorld, boolean announceTransition) {
         int previousLayerY = activeLayerY;
+        int previousBottomY = activeBandBottomY;
+        boolean use3x3Bands = shouldUse3x3Bands(client);
+
         SchematicScanner.LayerScanResult scan = SchematicScanner.scanLayers(
-                client, schematicWorld, schematicBounds, config, maxLayerYOverride, skippedBlocks.keySet()
+                client, schematicWorld, schematicBounds, config, maxLayerYOverride, skippedBlocks.keySet(), use3x3Bands
         );
 
         activeLayerY = scan.activeLayerY();
+        activeBandBottomY = scan.activeBandBottomY();
         activeLayerRemaining = scan.activeLayerRemaining();
         totalLayersRemaining = scan.totalLayersRemaining();
         pendingLayerBoxes = config.renderLayers ? scan.pendingLayers() : Collections.emptyList();
@@ -161,11 +191,12 @@ public class LitematicaAutoMiner implements ClientModInitializer {
                 && config.layerByLayer
                 && previousLayerY != Integer.MIN_VALUE
                 && activeLayerY != Integer.MIN_VALUE
-                && activeLayerY < previousLayerY
+                && activeLayerY < previousBottomY
                 && client.player != null) {
             client.player.sendMessage(
                     Text.literal("[AutoMine] Xong 100% layer Y=" + previousLayerY
-                            + " -> Xuong layer Y=" + activeLayerY
+                            + (previousBottomY < previousLayerY ? ".." + previousBottomY : "")
+                            + " -> Tu dao xuong " + formatBandLabel()
                             + " (con " + activeLayerRemaining + " block)"),
                     false
             );
@@ -188,6 +219,8 @@ public class LitematicaAutoMiner implements ClientModInitializer {
                             currentTarget = null;
                             currentWalkTarget = null;
                             walkingTo3x3Center = false;
+                            descendingToNextLayer = false;
+                            needsPitchLeveling = false;
                             scanRefreshTicks = 0;
                             resetStuckTracker();
                             ctx.getSource().sendFeedback(Text.literal("[AutoMine 3x3] Started."));
@@ -212,8 +245,7 @@ public class LitematicaAutoMiner implements ClientModInitializer {
                                                     return 0;
                                                 }
                                             }
-                                            currentTarget = null;
-                                            currentWalkTarget = null;
+                                            rescanSchematicNow(MinecraftClient.getInstance());
                                             releaseAttack(MinecraftClient.getInstance());
                                             ctx.getSource().sendFeedback(Text.literal(
                                                     "[AutoMine 3x3] Mode set to: " + config.mode));
@@ -225,7 +257,8 @@ public class LitematicaAutoMiner implements ClientModInitializer {
                                     if (client.player == null) {
                                         return 0;
                                     }
-                                    maxLayerYOverride = client.player.getBlockY();
+                                    boolean use3Band = config.mode != AutoMineConfig.MineMode.FORCE_1X1;
+                                    maxLayerYOverride = client.player.getBlockY() + (use3Band ? 2 : 0);
                                     config.layerByLayer = true;
                                     rescanSchematicNow(client);
                                     ctx.getSource().sendFeedback(Text.literal(
@@ -337,7 +370,6 @@ public class LitematicaAutoMiner implements ClientModInitializer {
             return;
         }
 
-        // Always lock strictBounds so AutoMine can NEVER mine blocks outside Litematica
         config.strictBounds = true;
 
         long now = System.currentTimeMillis();
@@ -362,7 +394,6 @@ public class LitematicaAutoMiner implements ClientModInitializer {
             }
         }
 
-        // Always refresh Litematica bounds (supports both Schematic Placement and Area Selection)
         schematicBounds.refreshIfNeeded();
         WorldSchematic schematicWorld = SchematicWorldHandler.getSchematicWorld();
 
@@ -376,6 +407,7 @@ public class LitematicaAutoMiner implements ClientModInitializer {
         } else {
             pendingLayerBoxes = Collections.emptyList();
             activeLayerY = Integer.MIN_VALUE;
+            activeBandBottomY = Integer.MIN_VALUE;
             activeLayerRemaining = 0;
             totalLayersRemaining = 0;
         }
@@ -385,6 +417,8 @@ public class LitematicaAutoMiner implements ClientModInitializer {
             currentTarget = null;
             currentWalkTarget = null;
             walkingTo3x3Center = false;
+            descendingToNextLayer = false;
+            needsPitchLeveling = false;
             scanRefreshTicks = 0;
             resetStuckTracker();
             releaseAttack(client);
@@ -422,7 +456,6 @@ public class LitematicaAutoMiner implements ClientModInitializer {
             return;
         }
 
-        // Hard requirement: must have an active Litematica bounding box
         if (!schematicBounds.hasBounds()) {
             releaseAttack(client);
             movementController.stop(client);
@@ -443,6 +476,51 @@ public class LitematicaAutoMiner implements ClientModInitializer {
             return;
         }
 
+        // Smoothly bring view back to horizontal right after finishing an auto dig-down
+        if (needsPitchLeveling) {
+            releaseAttack(client);
+            movementController.stop(client);
+            boolean leveled = RotationController.rotatePitchSmoothlyTo(client.player, 0.0f, config);
+            if (leveled) {
+                needsPitchLeveling = false;
+            }
+            return;
+        }
+
+        boolean has3x3Pick = ToolManager.find3x3PickaxeSlot(client.player, config) != -1;
+        boolean allow3x3 = has3x3Pick && config.mode != AutoMineConfig.MineMode.FORCE_1X1;
+
+        // AUTO DIG-DOWN: When one layer finishes and player is standing above the next layer,
+        // automatically dig down into the next layer floor and then resume front mining.
+        if (config.layerByLayer && activeLayerY != Integer.MIN_VALUE) {
+            int bandHeight = activeLayerY - activeBandBottomY + 1;
+            int desiredFeetY = (allow3x3 && bandHeight == 3)
+                    ? activeBandBottomY
+                    : (activeLayerY + 1);
+            int playerFeetY = client.player.getBlockY();
+
+            if (playerFeetY <= desiredFeetY) {
+                if (descendingToNextLayer) {
+                    descendingToNextLayer = false;
+                    needsPitchLeveling = true;
+                    currentTarget = null;
+                    currentWalkTarget = null;
+                    releaseAttack(client);
+                    movementController.stop(client);
+                    resetStuckTracker();
+                    refreshLayerState(client, schematicWorld, false);
+                    return;
+                }
+            } else if (descendingToNextLayer || (client.player.isOnGround() && playerFeetY > activeLayerY)) {
+                descendingToNextLayer = true;
+                handleAutoDigDown(client, schematicWorld, allow3x3, desiredFeetY);
+                return;
+            }
+        } else {
+            descendingToNextLayer = false;
+        }
+
+        // Target block just broke -> release click and immediately refresh layer state
         if (currentTarget != null && client.world.getBlockState(currentTarget.pos()).isAir()) {
             releaseAttack(client);
             currentTarget = null;
@@ -455,24 +533,23 @@ public class LitematicaAutoMiner implements ClientModInitializer {
             return;
         }
 
-        boolean has3x3Pick = ToolManager.find3x3PickaxeSlot(client.player, config) != -1;
-        boolean allow3x3 = has3x3Pick && config.mode != AutoMineConfig.MineMode.FORCE_1X1;
-
         if (currentTarget != null && !SchematicScanner.isTargetStillValid(
-                client, schematicWorld, schematicBounds, config, currentTarget, activeLayerY, skippedBlocks.keySet())) {
+                client, schematicWorld, schematicBounds, config, currentTarget,
+                activeLayerY, activeBandBottomY, skippedBlocks.keySet())) {
             releaseAttack(client);
             currentTarget = null;
             resetStuckTracker();
         }
 
-        // PHASE 1: Reachable 3x3 centers strictly inside Litematica bounds
+        // PHASE 1: Reachable 3x3 center strictly IN FRONT of the player inside the current band
         if (currentTarget == null && allow3x3) {
             currentTarget = SchematicScanner.findBestTarget(
-                    client, schematicWorld, schematicBounds, config, activeLayerY, skippedBlocks.keySet(), false
+                    client, schematicWorld, schematicBounds, config,
+                    activeLayerY, activeBandBottomY, skippedBlocks.keySet(), false
             );
         }
 
-        // No reachable 3x3 center -> walk toward the Litematica region (NEVER mine outside!)
+        // No reachable 3x3 center in front -> walk toward the next 3x3 center in the current band
         if (currentTarget == null) {
             if (config.layerByLayer && activeLayerY == Integer.MIN_VALUE) {
                 movementController.stop(client);
@@ -484,31 +561,16 @@ public class LitematicaAutoMiner implements ClientModInitializer {
                 return;
             }
 
-            double eyeDiffY = (activeLayerY + 0.5) - client.player.getEyePos().y;
-            if (config.layerByLayer && Math.abs(eyeDiffY) > config.maxReach + 1.0) {
-                movementController.stop(client);
-                visualTargetPos = null;
-                if (++statusTickCounter >= 15) {
-                    statusTickCounter = 0;
-                    String dir = eyeDiffY > 0 ? "cao hon" : "thap hon";
-                    client.player.sendMessage(
-                            Text.literal("[AutoMine] Layer Y=" + activeLayerY + " (con " + activeLayerRemaining
-                                    + ") dang " + dir + " tam voi - hay len/xuong hoac go /automine layer here"),
-                            true
-                    );
-                }
-                return;
-            }
-
             if (allow3x3 && config.autoWalk) {
                 if (!walkingTo3x3Center
                         || currentWalkTarget == null
                         || walkScanTicks <= 0
                         || skippedBlocks.containsKey(currentWalkTarget)
                         || !SchematicScanner.isMineableBlock(client, schematicWorld, currentWalkTarget, schematicBounds, config)
-                        || (config.layerByLayer && currentWalkTarget.getY() != activeLayerY)) {
+                        || (config.layerByLayer && (currentWalkTarget.getY() > activeLayerY || currentWalkTarget.getY() < activeBandBottomY))) {
                     BlockPos next3x3Center = SchematicScanner.findNearest3x3CenterWalkTarget(
-                            client, schematicWorld, schematicBounds, config, activeLayerY, skippedBlocks.keySet()
+                            client, schematicWorld, schematicBounds, config,
+                            activeLayerY, activeBandBottomY, skippedBlocks.keySet()
                     );
                     if (next3x3Center != null) {
                         if (!next3x3Center.equals(currentWalkTarget)) {
@@ -532,10 +594,11 @@ public class LitematicaAutoMiner implements ClientModInitializer {
                 }
             }
 
-            // PHASE 2: 1x1 cleanup strictly inside Litematica bounds after 3x3 centers are done
+            // PHASE 2: Front-only 1x1 cleanup inside the current band once 3x3 centers are done
             if (config.mode != AutoMineConfig.MineMode.FORCE_3X3) {
                 currentTarget = SchematicScanner.findBestTarget(
-                        client, schematicWorld, schematicBounds, config, activeLayerY, skippedBlocks.keySet(), true
+                        client, schematicWorld, schematicBounds, config,
+                        activeLayerY, activeBandBottomY, skippedBlocks.keySet(), true
                 );
             }
 
@@ -546,9 +609,10 @@ public class LitematicaAutoMiner implements ClientModInitializer {
                             || walkScanTicks <= 0
                             || skippedBlocks.containsKey(currentWalkTarget)
                             || !SchematicScanner.isMineableBlock(client, schematicWorld, currentWalkTarget, schematicBounds, config)
-                            || (config.layerByLayer && currentWalkTarget.getY() != activeLayerY)) {
+                            || (config.layerByLayer && (currentWalkTarget.getY() > activeLayerY || currentWalkTarget.getY() < activeBandBottomY))) {
                         BlockPos next1x1 = SchematicScanner.findNearest1x1WalkTarget(
-                                client, schematicWorld, schematicBounds, config, activeLayerY, skippedBlocks.keySet()
+                                client, schematicWorld, schematicBounds, config,
+                                activeLayerY, activeBandBottomY, skippedBlocks.keySet()
                         );
                         if (next1x1 != null && !next1x1.equals(currentWalkTarget)) {
                             arrivedNoSightTicks = 0;
@@ -578,8 +642,8 @@ public class LitematicaAutoMiner implements ClientModInitializer {
                         );
                     } else {
                         client.player.sendMessage(
-                                Text.literal("[AutoMine] Layer Y=" + activeLayerY + " con " + activeLayerRemaining
-                                        + " block trong khung - hay di chuyen lai gan khung"),
+                                Text.literal("[AutoMine] " + formatBandLabel() + " con " + activeLayerRemaining
+                                        + " block - quay mat ve phia block trong khung"),
                                 true
                         );
                     }
@@ -588,7 +652,7 @@ public class LitematicaAutoMiner implements ClientModInitializer {
             }
         }
 
-        // Target locked strictly inside Litematica bounds -> stop walking and mine
+        // Front target locked -> stop walking and mine
         movementController.stop(client);
         currentWalkTarget = null;
         walkingTo3x3Center = false;
@@ -647,13 +711,151 @@ public class LitematicaAutoMiner implements ClientModInitializer {
                     ? ("TAM 3x3 (" + currentTarget.score() + "/9, " + currentTarget.hitSide().asString().toUpperCase(Locale.ROOT) + ")")
                     : "TIA VIEN 1x1";
             client.player.sendMessage(
-                    Text.literal("[AutoMine] Layer Y=" + currentTarget.pos().getY()
+                    Text.literal("[AutoMine] " + formatBandLabel()
                             + " (con " + activeLayerRemaining + ") | " + modeTag),
                     true
             );
         }
 
         holdAttack(client);
+    }
+
+    /**
+     * Safely digs straight down beneath the player's feet (using 3x3 when inside bounds, else 1x1)
+     * until the player stands on the floor of the next layer band.
+     */
+    private void handleAutoDigDown(
+            MinecraftClient client,
+            WorldSchematic schematicWorld,
+            boolean allow3x3,
+            int desiredFeetY
+    ) {
+        currentTarget = null;
+
+        // Wait cleanly while dropping between blocks
+        if (!client.player.isOnGround()) {
+            releaseAttack(client);
+            movementController.stop(client);
+            return;
+        }
+
+        BlockPos underFeet = BlockPos.ofFloored(
+                client.player.getX(), client.player.getY() - 0.1, client.player.getZ()
+        );
+
+        boolean standingOnSafeDigBlock = underFeet.getY() >= desiredFeetY
+                && !skippedBlocks.containsKey(underFeet)
+                && SchematicScanner.isSafeDigDownBlock(client, schematicWorld, underFeet, schematicBounds, config);
+
+        if (standingOnSafeDigBlock) {
+            movementController.stop(client);
+            currentWalkTarget = null;
+            visualTargetPos = underFeet;
+
+            boolean canUse3x3Down = allow3x3
+                    && SchematicScanner.evaluate3x3Score(
+                            client, schematicWorld, underFeet, Direction.UP,
+                            schematicBounds, config, activeLayerY, activeBandBottomY
+                    ) >= 1;
+
+            BlockState state = client.world.getBlockState(underFeet);
+            boolean toolReady = ToolManager.selectToolForTarget(client.player, state, canUse3x3Down, config);
+            if (!toolReady) {
+                stopAll(client);
+                client.player.sendMessage(
+                        Text.literal("[AutoMine 3x3] Stopped: No safe tool with sufficient durability available."),
+                        false
+                );
+                return;
+            }
+
+            Vec3d aimDown = RotationController.getFaceAimPoint(underFeet, Direction.UP);
+            boolean aimed = RotationController.rotateSmoothlyTowards(client, client.player, aimDown, config);
+            boolean crosshairLocked = client.crosshairTarget instanceof BlockHitResult hit
+                    && hit.getBlockPos().equals(underFeet)
+                    && hit.getSide() == Direction.UP;
+
+            if (!aimed || !crosshairLocked) {
+                releaseAttack(client);
+                return;
+            }
+
+            if (!underFeet.equals(miningPosTracker)) {
+                miningPosTracker = underFeet;
+                miningStuckTicks = 0;
+            } else {
+                miningStuckTicks++;
+                if (miningStuckTicks >= MAX_STUCK_MINE_TICKS) {
+                    skippedBlocks.put(underFeet, System.currentTimeMillis() + SKIP_MINE_DURATION_MS);
+                    releaseAttack(client);
+                    resetStuckTracker();
+                    return;
+                }
+            }
+
+            if (++statusTickCounter >= 10) {
+                statusTickCounter = 0;
+                client.player.sendMessage(
+                        Text.literal("[AutoMine] Dang tu dao xuong " + formatBandLabel()
+                                + " (Y=" + underFeet.getY() + " -> " + desiredFeetY + ")"),
+                        true
+                );
+            }
+
+            holdAttack(client);
+            return;
+        }
+
+        // Not standing on a safe dig-down block -> walk onto the nearest safe column inside the schematic
+        releaseAttack(client);
+        int digY = client.player.getBlockY() - 1;
+        if (config.autoWalk) {
+            if (currentWalkTarget == null
+                    || walkScanTicks <= 0
+                    || currentWalkTarget.getY() != digY
+                    || skippedBlocks.containsKey(currentWalkTarget)
+                    || !SchematicScanner.isSafeDigDownBlock(client, schematicWorld, currentWalkTarget, schematicBounds, config)) {
+                BlockPos nextSpot = SchematicScanner.findSafeDigDownColumn(
+                        client, schematicWorld, schematicBounds, config,
+                        digY, activeLayerY, activeBandBottomY, skippedBlocks.keySet()
+                );
+                if (nextSpot != null && !nextSpot.equals(currentWalkTarget)) {
+                    movementController.resetStuck();
+                }
+                currentWalkTarget = nextSpot;
+                walkScanTicks = 12;
+            } else {
+                walkScanTicks--;
+            }
+
+            if (currentWalkTarget != null) {
+                visualTargetPos = currentWalkTarget;
+                MovementController.MoveResult moveResult =
+                        movementController.walkTowards(client, currentWalkTarget, config, 0.35);
+                if (moveResult == MovementController.MoveResult.STUCK) {
+                    skippedBlocks.put(currentWalkTarget, System.currentTimeMillis() + SKIP_WALK_DURATION_MS);
+                    currentWalkTarget = null;
+                    walkScanTicks = 0;
+                } else if (++statusTickCounter >= 12) {
+                    statusTickCounter = 0;
+                    client.player.sendMessage(
+                            Text.literal("[AutoMine] Di toi cho an toan de dao xuong " + formatBandLabel()),
+                            true
+                    );
+                }
+                return;
+            }
+        }
+
+        movementController.stop(client);
+        visualTargetPos = null;
+        if (++statusTickCounter >= 15) {
+            statusTickCounter = 0;
+            client.player.sendMessage(
+                    Text.literal("[AutoMine] Khong tim thay diem dao xuong an toan (tranh lava/vuc sau) cho " + formatBandLabel()),
+                    true
+            );
+        }
     }
 
     private void handleAutoWalk(MinecraftClient client, boolean is3x3Center) {
@@ -690,12 +892,12 @@ public class LitematicaAutoMiner implements ClientModInitializer {
             String targetType = is3x3Center ? "tam 3x3" : "vien 1x1";
             if (moveResult == MovementController.MoveResult.BLOCKED_HAZARD) {
                 client.player.sendMessage(
-                        Text.literal("[AutoMine] Layer Y=" + activeLayerY + " | Dung truoc vuc sau/lava"),
+                        Text.literal("[AutoMine] " + formatBandLabel() + " | Dung truoc vuc sau/lava"),
                         true
                 );
             } else {
                 client.player.sendMessage(
-                        Text.literal("[AutoMine] Layer Y=" + activeLayerY + " | Di toi " + targetType
+                        Text.literal("[AutoMine] " + formatBandLabel() + " | Di toi " + targetType
                                 + " (" + currentWalkTarget.getX() + ", " + currentWalkTarget.getZ() + ")"),
                         true
                 );
@@ -714,6 +916,8 @@ public class LitematicaAutoMiner implements ClientModInitializer {
         currentTarget = null;
         currentWalkTarget = null;
         walkingTo3x3Center = false;
+        descendingToNextLayer = false;
+        needsPitchLeveling = false;
         visualTargetPos = null;
         resetStuckTracker();
         releaseAttack(client);
