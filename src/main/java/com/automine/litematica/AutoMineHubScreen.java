@@ -1,219 +1,546 @@
 package com.automine.litematica;
 
-import net.minecraft.client.gui.DrawContext;
-import net.minecraft.client.gui.screen.Screen;
-import net.minecraft.client.gui.widget.ButtonWidget;
+import com.mojang.brigadier.arguments.BoolArgumentType;
+import com.mojang.brigadier.arguments.IntegerArgumentType;
+import com.mojang.brigadier.arguments.StringArgumentType;
+import fi.dy.masa.litematica.world.SchematicWorldHandler;
+import fi.dy.masa.litematica.world.WorldSchematic;
+import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager;
+import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+import net.minecraft.block.BlockState;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.option.KeyBinding;
+import net.minecraft.client.util.InputUtil;
 import net.minecraft.text.Text;
-import net.minecraft.util.Formatting;
+import net.minecraft.util.Identifier;
+import net.minecraft.util.hit.BlockHitResult;
+import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Vec3d;
+import org.lwjgl.glfw.GLFW;
 
-import java.util.function.Supplier;
+import java.util.Collections;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.ThreadLocalRandom;
 
 /**
- * Unified clickable control Hub for Litematica AutoMiner.
- * Lets the user toggle every feature on/off and adjust 3x3 settings in one screen.
+ * Fabric Client Mod for Minecraft 1.21.11
+ * Layer-by-layer Litematica autominer with unified toggleable Hub GUI,
+ * 3x3 center targeting, auto-walking, vanilla attackKey holding,
+ * and orange square outlines for pending layers.
  */
-public class AutoMineHubScreen extends Screen {
+public class LitematicaAutoMiner implements ClientModInitializer {
 
-    private static final int PANEL_WIDTH = 320;
-    private static final int PANEL_HEIGHT = 206;
+    private static final KeyBinding.Category MOD_CATEGORY =
+            KeyBinding.Category.create(Identifier.of("litematica_automine", "main"));
 
-    private final AutoMineConfig config;
-    private final Supplier<String> statusSupplier;
-    private final Runnable onConfigChanged;
-    private final Runnable onRescan;
+    private final AutoMineConfig config = new AutoMineConfig();
+    private final SchematicBounds schematicBounds = new SchematicBounds();
+    private final MovementController movementController = new MovementController();
 
-    private int panelX;
-    private int panelY;
+    private KeyBinding toggleKey;
+    private KeyBinding hubKey;
+    private SchematicScanner.MiningTarget currentTarget = null;
+    private BlockPos currentWalkTarget = null;
+    private volatile List<SchematicScanner.PendingLayerBox> pendingLayerBoxes = Collections.emptyList();
+    private volatile BlockPos visualTargetPos = null;
 
-    public AutoMineHubScreen(
-            AutoMineConfig config,
-            Supplier<String> statusSupplier,
-            Runnable onConfigChanged,
-            Runnable onRescan
-    ) {
-        super(Text.literal("Litematica AutoMiner Hub"));
-        this.config = config;
-        this.statusSupplier = statusSupplier;
-        this.onConfigChanged = onConfigChanged;
-        this.onRescan = onRescan;
-    }
-
-    @Override
-    protected void init() {
-        super.init();
-        panelX = (this.width - PANEL_WIDTH) / 2;
-        panelY = (this.height - PANEL_HEIGHT) / 2;
-
-        int leftX = panelX + 14;
-        int rightX = panelX + 164;
-        int btnW = 142;
-        int btnH = 20;
-
-        // Row 1: Main AutoMine toggle & Mining Mode
-        int row1Y = panelY + 46;
-        this.addDrawableChild(ButtonWidget.builder(toggleText("AutoMine", config.enabled), btn -> {
-            config.enabled = !config.enabled;
-            btn.setMessage(toggleText("AutoMine", config.enabled));
-            onConfigChanged.run();
-        }).dimensions(leftX, row1Y, btnW, btnH).build());
-
-        this.addDrawableChild(ButtonWidget.builder(modeText(), btn -> {
-            cycleMode();
-            btn.setMessage(modeText());
-            onConfigChanged.run();
-        }).dimensions(rightX, row1Y, btnW, btnH).build());
-
-        // Row 2: Layer-by-layer & Auto Walk
-        int row2Y = panelY + 72;
-        this.addDrawableChild(ButtonWidget.builder(toggleText("Tung Layer", config.layerByLayer), btn -> {
-            config.layerByLayer = !config.layerByLayer;
-            btn.setMessage(toggleText("Tung Layer", config.layerByLayer));
-            onConfigChanged.run();
-        }).dimensions(leftX, row2Y, btnW, btnH).build());
-
-        this.addDrawableChild(ButtonWidget.builder(toggleText("Tu Di Chuyen", config.autoWalk), btn -> {
-            config.autoWalk = !config.autoWalk;
-            btn.setMessage(toggleText("Tu Di Chuyen", config.autoWalk));
-            onConfigChanged.run();
-        }).dimensions(rightX, row2Y, btnW, btnH).build());
-
-        // Row 3: Orange Layer Outline & Strict Bounds
-        int row3Y = panelY + 98;
-        this.addDrawableChild(ButtonWidget.builder(toggleText("Khung Cam", config.renderLayers), btn -> {
-            config.renderLayers = !config.renderLayers;
-            btn.setMessage(toggleText("Khung Cam", config.renderLayers));
-            onConfigChanged.run();
-        }).dimensions(leftX, row3Y, btnW, btnH).build());
-
-        this.addDrawableChild(ButtonWidget.builder(toggleText("Khoa Khung", config.strictBounds), btn -> {
-            config.strictBounds = !config.strictBounds;
-            btn.setMessage(toggleText("Khoa Khung", config.strictBounds));
-            onConfigChanged.run();
-        }).dimensions(rightX, row3Y, btnW, btnH).build());
-
-        // Row 4: 3x3 Pickaxe Slot & Minimum 3x3 Score
-        int row4Y = panelY + 124;
-        this.addDrawableChild(ButtonWidget.builder(slotText(), btn -> {
-            cycle3x3Slot();
-            btn.setMessage(slotText());
-            onConfigChanged.run();
-        }).dimensions(leftX, row4Y, btnW, btnH).build());
-
-        this.addDrawableChild(ButtonWidget.builder(minScoreText(), btn -> {
-            cycleMinScore();
-            btn.setMessage(minScoreText());
-            onConfigChanged.run();
-        }).dimensions(rightX, row4Y, btnW, btnH).build());
-
-        // Row 5: Rescan Schematic & Close Hub
-        int row5Y = panelY + 154;
-        this.addDrawableChild(ButtonWidget.builder(
-                Text.literal("Quet Lai Layer").formatted(Formatting.GOLD),
-                btn -> onRescan.run()
-        ).dimensions(leftX, row5Y, btnW, btnH).build());
-
-        this.addDrawableChild(ButtonWidget.builder(
-                Text.literal("Dong Hub (ESC)"),
-                btn -> this.close()
-        ).dimensions(rightX, row5Y, btnW, btnH).build());
-    }
+    private boolean openHubNextTick = false;
+    private boolean holdingAttack = false;
+    private int activeLayerY = Integer.MIN_VALUE;
+    private int layerRefreshTicks = 0;
+    private int renderRefreshTicks = 0;
+    private int walkScanTicks = 0;
+    private int cooldownTicks = 0;
+    private int statusTickCounter = 0;
+    private float lastHealth = -1.0f;
 
     @Override
-    public void renderBackground(DrawContext context, int mouseX, int mouseY, float delta) {
-        super.renderBackground(context, mouseX, mouseY, delta);
+    public void onInitializeClient() {
+        toggleKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+                "key.litematica_automine.toggle",
+                InputUtil.Type.KEYSYM,
+                GLFW.GLFW_KEY_K,
+                MOD_CATEGORY
+        ));
 
-        // Dark translucent hub body & header
-        context.fill(panelX, panelY, panelX + PANEL_WIDTH, panelY + PANEL_HEIGHT, 0xD814161D);
-        context.fill(panelX, panelY, panelX + PANEL_WIDTH, panelY + 38, 0xE61E212B);
+        hubKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+                "key.litematica_automine.hub",
+                InputUtil.Type.KEYSYM,
+                GLFW.GLFW_KEY_RIGHT_SHIFT,
+                MOD_CATEGORY
+        ));
 
-        // Orange 1px outline around hub
-        int border = 0xFFFF8C00;
-        context.fill(panelX, panelY, panelX + PANEL_WIDTH, panelY + 1, border);
-        context.fill(panelX, panelY + PANEL_HEIGHT - 1, panelX + PANEL_WIDTH, panelY + PANEL_HEIGHT, border);
-        context.fill(panelX, panelY, panelX + 1, panelY + PANEL_HEIGHT, border);
-        context.fill(panelX + PANEL_WIDTH - 1, panelY, panelX + PANEL_WIDTH, panelY + PANEL_HEIGHT, border);
-        context.fill(panelX + 1, panelY + 38, panelX + PANEL_WIDTH - 1, panelY + 39, 0xAAFF8C00);
-    }
-
-    @Override
-    public void render(DrawContext context, int mouseX, int mouseY, float delta) {
-        super.render(context, mouseX, mouseY, delta);
-
-        int centerX = panelX + PANEL_WIDTH / 2;
-        context.drawCenteredTextWithShadow(
-                this.textRenderer,
-                Text.literal("LITEMATICA AUTOMINER HUB").formatted(Formatting.BOLD),
-                centerX,
-                panelY + 9,
-                0xFFFF9900
+        registerCommands();
+        LayerOutlineRenderer.register(
+                () -> config.renderLayers,
+                () -> pendingLayerBoxes,
+                () -> visualTargetPos
         );
-        context.drawCenteredTextWithShadow(
-                this.textRenderer,
-                Text.literal(statusSupplier.get()),
-                centerX,
-                panelY + 23,
-                0xFFCCCCCC
-        );
-        context.drawCenteredTextWithShadow(
-                this.textRenderer,
-                Text.literal("Right Shift: Mo/Dong Hub  |  K: Bat/Tat nhanh"),
-                centerX,
-                panelY + 185,
-                0xFF999999
+        ClientTickEvents.END_CLIENT_TICK.register(this::onClientTick);
+    }
+
+    private AutoMineHubScreen createHubScreen(MinecraftClient client) {
+        return new AutoMineHubScreen(
+                config,
+                () -> buildLiveStatusText(client),
+                () -> {
+                    currentTarget = null;
+                    currentWalkTarget = null;
+                    layerRefreshTicks = 0;
+                    renderRefreshTicks = 0;
+                    if (!config.enabled) {
+                        visualTargetPos = null;
+                        releaseAttack(client);
+                        movementController.stop(client);
+                    } else if (!config.autoWalk) {
+                        movementController.stop(client);
+                    }
+                },
+                () -> rescanSchematicNow(client)
         );
     }
 
-    @Override
-    public boolean shouldPause() {
-        return false;
+    private String buildLiveStatusText(MinecraftClient client) {
+        String layerText = activeLayerY == Integer.MIN_VALUE ? "Done" : ("Y=" + activeLayerY);
+        int detected = client.player != null
+                ? ToolManager.find3x3PickaxeSlot(client.player, config)
+                : -1;
+        String toolText = detected == -1 ? "Khong thay" : ("O #" + (detected + 1));
+        return "Layer: " + layerText + "  |  Cup 3x3: " + toolText;
     }
 
-    private Text toggleText(String label, boolean enabled) {
-        return Text.literal(label + ": ")
-                .append(Text.literal(enabled ? "ON" : "OFF")
-                        .formatted(enabled ? Formatting.GREEN : Formatting.RED));
-    }
-
-    private Text modeText() {
-        String name = switch (config.mode) {
-            case AUTO -> "AUTO";
-            case FORCE_3X3 -> "3x3";
-            case FORCE_1X1 -> "1x1";
-        };
-        return Text.literal("Che do: ")
-                .append(Text.literal(name).formatted(Formatting.AQUA));
-    }
-
-    private Text slotText() {
-        String slot = (config.pickaxe3x3Slot < 0)
-                ? "AUTO"
-                : ("O #" + (config.pickaxe3x3Slot + 1));
-        return Text.literal("Cup 3x3: ")
-                .append(Text.literal(slot).formatted(Formatting.YELLOW));
-    }
-
-    private Text minScoreText() {
-        return Text.literal("Min 3x3: ")
-                .append(Text.literal(config.min3x3Score + "/9").formatted(Formatting.YELLOW));
-    }
-
-    private void cycleMode() {
-        config.mode = switch (config.mode) {
-            case AUTO -> AutoMineConfig.MineMode.FORCE_3X3;
-            case FORCE_3X3 -> AutoMineConfig.MineMode.FORCE_1X1;
-            case FORCE_1X1 -> AutoMineConfig.MineMode.AUTO;
-        };
-    }
-
-    private void cycle3x3Slot() {
-        if (config.pickaxe3x3Slot >= 8) {
-            config.pickaxe3x3Slot = -1;
-        } else {
-            config.pickaxe3x3Slot++;
+    private void rescanSchematicNow(MinecraftClient client) {
+        currentTarget = null;
+        currentWalkTarget = null;
+        activeLayerY = Integer.MIN_VALUE;
+        layerRefreshTicks = 0;
+        renderRefreshTicks = 0;
+        schematicBounds.refreshIfNeeded();
+        WorldSchematic sw = SchematicWorldHandler.getSchematicWorld();
+        if (sw != null && client.player != null && client.world != null) {
+            activeLayerY = SchematicScanner.findHighestActiveLayerY(client, sw, schematicBounds, config);
+            if (config.renderLayers) {
+                pendingLayerBoxes = SchematicScanner.findPendingLayerBoxes(
+                        client, sw, schematicBounds, config, activeLayerY
+                );
+            } else {
+                pendingLayerBoxes = Collections.emptyList();
+            }
         }
     }
 
-    private void cycleMinScore() {
-        config.min3x3Score = (config.min3x3Score >= 9) ? 1 : (config.min3x3Score + 1);
+    private void registerCommands() {
+        ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) ->
+                dispatcher.register(ClientCommandManager.literal("automine")
+                        .executes(ctx -> {
+                            openHubNextTick = true;
+                            return 1;
+                        })
+                        .then(ClientCommandManager.literal("hub").executes(ctx -> {
+                            openHubNextTick = true;
+                            return 1;
+                        }))
+                        .then(ClientCommandManager.literal("start").executes(ctx -> {
+                            config.enabled = true;
+                            currentTarget = null;
+                            currentWalkTarget = null;
+                            layerRefreshTicks = 0;
+                            ctx.getSource().sendFeedback(Text.literal("[AutoMine 3x3] Started."));
+                            return 1;
+                        }))
+                        .then(ClientCommandManager.literal("stop").executes(ctx -> {
+                            stopAll(MinecraftClient.getInstance());
+                            ctx.getSource().sendFeedback(Text.literal("[AutoMine 3x3] Stopped."));
+                            return 1;
+                        }))
+                        .then(ClientCommandManager.literal("mode")
+                                .then(ClientCommandManager.argument("mode", StringArgumentType.word())
+                                        .executes(ctx -> {
+                                            String raw = StringArgumentType.getString(ctx, "mode").toLowerCase(Locale.ROOT);
+                                            switch (raw) {
+                                                case "auto" -> config.mode = AutoMineConfig.MineMode.AUTO;
+                                                case "3x3" -> config.mode = AutoMineConfig.MineMode.FORCE_3X3;
+                                                case "1x1" -> config.mode = AutoMineConfig.MineMode.FORCE_1X1;
+                                                default -> {
+                                                    ctx.getSource().sendFeedback(Text.literal(
+                                                            "[AutoMine 3x3] Invalid mode. Use: auto | 3x3 | 1x1"));
+                                                    return 0;
+                                                }
+                                            }
+                                            currentTarget = null;
+                                            releaseAttack(MinecraftClient.getInstance());
+                                            ctx.getSource().sendFeedback(Text.literal(
+                                                    "[AutoMine 3x3] Mode set to: " + config.mode));
+                                            return 1;
+                                        })))
+                        .then(ClientCommandManager.literal("layer")
+                                .then(ClientCommandManager.argument("enabled", BoolArgumentType.bool())
+                                        .executes(ctx -> {
+                                            config.layerByLayer = BoolArgumentType.getBool(ctx, "enabled");
+                                            currentTarget = null;
+                                            currentWalkTarget = null;
+                                            activeLayerY = Integer.MIN_VALUE;
+                                            layerRefreshTicks = 0;
+                                            renderRefreshTicks = 0;
+                                            releaseAttack(MinecraftClient.getInstance());
+                                            ctx.getSource().sendFeedback(Text.literal(
+                                                    "[AutoMine 3x3] Layer-by-layer top-down: " + config.layerByLayer));
+                                            return 1;
+                                        })))
+                        .then(ClientCommandManager.literal("walk")
+                                .then(ClientCommandManager.argument("enabled", BoolArgumentType.bool())
+                                        .executes(ctx -> {
+                                            config.autoWalk = BoolArgumentType.getBool(ctx, "enabled");
+                                            if (!config.autoWalk) {
+                                                currentWalkTarget = null;
+                                                movementController.stop(MinecraftClient.getInstance());
+                                            }
+                                            ctx.getSource().sendFeedback(Text.literal(
+                                                    "[AutoMine 3x3] Auto-walk: " + config.autoWalk));
+                                            return 1;
+                                        })))
+                        .then(ClientCommandManager.literal("render")
+                                .then(ClientCommandManager.argument("enabled", BoolArgumentType.bool())
+                                        .executes(ctx -> {
+                                            config.renderLayers = BoolArgumentType.getBool(ctx, "enabled");
+                                            renderRefreshTicks = 0;
+                                            ctx.getSource().sendFeedback(Text.literal(
+                                                    "[AutoMine 3x3] Orange layer render: " + config.renderLayers));
+                                            return 1;
+                                        })))
+                        .then(ClientCommandManager.literal("3x3slot")
+                                .then(ClientCommandManager.literal("auto").executes(ctx -> {
+                                    config.pickaxe3x3Slot = -1;
+                                    ctx.getSource().sendFeedback(Text.literal(
+                                            "[AutoMine 3x3] 3x3 pickaxe slot set to AUTO-DETECT."));
+                                    return 1;
+                                }))
+                                .then(ClientCommandManager.argument("slot", IntegerArgumentType.integer(1, 9))
+                                        .executes(ctx -> {
+                                            int slot1Based = IntegerArgumentType.getInteger(ctx, "slot");
+                                            config.pickaxe3x3Slot = slot1Based - 1;
+                                            ctx.getSource().sendFeedback(Text.literal(
+                                                    "[AutoMine 3x3] 3x3 pickaxe slot locked to hotbar #" + slot1Based));
+                                            return 1;
+                                        })))
+                        .then(ClientCommandManager.literal("minscore")
+                                .then(ClientCommandManager.argument("blocks", IntegerArgumentType.integer(1, 9))
+                                        .executes(ctx -> {
+                                            config.min3x3Score = IntegerArgumentType.getInteger(ctx, "blocks");
+                                            ctx.getSource().sendFeedback(Text.literal(
+                                                    "[AutoMine 3x3] Minimum 3x3 score set to: " + config.min3x3Score + "/9"));
+                                            return 1;
+                                        })))
+                        .then(ClientCommandManager.literal("strictbounds")
+                                .then(ClientCommandManager.argument("enabled", BoolArgumentType.bool())
+                                        .executes(ctx -> {
+                                            config.strictBounds = BoolArgumentType.getBool(ctx, "enabled");
+                                            currentTarget = null;
+                                            currentWalkTarget = null;
+                                            activeLayerY = Integer.MIN_VALUE;
+                                            layerRefreshTicks = 0;
+                                            renderRefreshTicks = 0;
+                                            releaseAttack(MinecraftClient.getInstance());
+                                            ctx.getSource().sendFeedback(Text.literal(
+                                                    "[AutoMine 3x3] Strict schematic bounds: " + config.strictBounds));
+                                            return 1;
+                                        })))
+                        .then(ClientCommandManager.literal("status").executes(ctx -> {
+                            MinecraftClient client = MinecraftClient.getInstance();
+                            ctx.getSource().sendFeedback(Text.literal(
+                                    "[AutoMine 3x3] Enabled=" + config.enabled
+                                            + " | Mode=" + config.mode
+                                            + " | " + buildLiveStatusText(client)
+                                            + " | Walk=" + config.autoWalk
+                                            + " | Render=" + config.renderLayers));
+                            return 1;
+                        }))
+                )
+        );
+    }
+
+    private void onClientTick(MinecraftClient client) {
+        if (client.player == null || client.world == null || client.interactionManager == null) {
+            releaseAttack(client);
+            movementController.stop(client);
+            pendingLayerBoxes = Collections.emptyList();
+            visualTargetPos = null;
+            return;
+        }
+
+        // Open Hub triggered by /automine or /automine hub (after chat screen closes)
+        if (openHubNextTick) {
+            openHubNextTick = false;
+            releaseAttack(client);
+            movementController.stop(client);
+            client.setScreen(createHubScreen(client));
+            return;
+        }
+
+        // Open Hub directly via Right Shift
+        while (hubKey.wasPressed()) {
+            if (client.currentScreen == null) {
+                releaseAttack(client);
+                movementController.stop(client);
+                client.setScreen(createHubScreen(client));
+                return;
+            }
+        }
+
+        WorldSchematic schematicWorld = SchematicWorldHandler.getSchematicWorld();
+        if (schematicWorld != null) {
+            schematicBounds.refreshIfNeeded();
+        }
+
+        // Keep orange layer overlay updated even while Hub is open or AutoMine is off
+        if (config.renderLayers && schematicWorld != null) {
+            if (renderRefreshTicks <= 0) {
+                if (activeLayerY == Integer.MIN_VALUE || !config.enabled) {
+                    activeLayerY = SchematicScanner.findHighestActiveLayerY(
+                            client, schematicWorld, schematicBounds, config
+                    );
+                }
+                pendingLayerBoxes = SchematicScanner.findPendingLayerBoxes(
+                        client, schematicWorld, schematicBounds, config, activeLayerY
+                );
+                renderRefreshTicks = 15;
+            } else {
+                renderRefreshTicks--;
+            }
+        } else {
+            pendingLayerBoxes = Collections.emptyList();
+        }
+
+        while (toggleKey.wasPressed()) {
+            config.enabled = !config.enabled;
+            currentTarget = null;
+            currentWalkTarget = null;
+            layerRefreshTicks = 0;
+            renderRefreshTicks = 0;
+            releaseAttack(client);
+            movementController.stop(client);
+            lastHealth = client.player.getHealth();
+            client.player.sendMessage(
+                    Text.literal("[AutoMine 3x3] " + (config.enabled ? "ON (" + config.mode + ")" : "OFF")),
+                    true
+            );
+        }
+
+        if (!config.enabled) {
+            releaseAttack(client);
+            movementController.stop(client);
+            visualTargetPos = null;
+            lastHealth = client.player.getHealth();
+            return;
+        }
+
+        // Safety: stop immediately if player took damage
+        float currentHealth = client.player.getHealth();
+        if (lastHealth > 0 && currentHealth < lastHealth - 0.5f) {
+            stopAll(client);
+            client.player.sendMessage(
+                    Text.literal("[AutoMine 3x3] Stopped: Player took damage."),
+                    false
+            );
+            lastHealth = currentHealth;
+            return;
+        }
+        lastHealth = currentHealth;
+
+        // Pause safely when a GUI screen (including the Hub) is open or player is eating
+        if (client.currentScreen != null || client.player.isUsingItem()) {
+            releaseAttack(client);
+            movementController.stop(client);
+            return;
+        }
+
+        if (schematicWorld == null) {
+            releaseAttack(client);
+            movementController.stop(client);
+            visualTargetPos = null;
+            return;
+        }
+
+        // Refresh the highest unfinished Y layer (strictly top-down)
+        if (config.layerByLayer) {
+            if (layerRefreshTicks <= 0 || activeLayerY == Integer.MIN_VALUE) {
+                int newLayerY = SchematicScanner.findHighestActiveLayerY(
+                        client, schematicWorld, schematicBounds, config
+                );
+                if (activeLayerY != Integer.MIN_VALUE
+                        && newLayerY != Integer.MIN_VALUE
+                        && newLayerY < activeLayerY) {
+                    client.player.sendMessage(
+                            Text.literal("[AutoMine] Xong layer Y=" + activeLayerY + " -> xuong Y=" + newLayerY),
+                            false
+                    );
+                    renderRefreshTicks = 0;
+                }
+                activeLayerY = newLayerY;
+                layerRefreshTicks = 10;
+            } else {
+                layerRefreshTicks--;
+            }
+        }
+
+        if (cooldownTicks > 0) {
+            releaseAttack(client);
+            cooldownTicks--;
+            return;
+        }
+
+        // If the previous target block just broke, release click and re-check immediately
+        if (currentTarget != null && client.world.getBlockState(currentTarget.pos()).isAir()) {
+            releaseAttack(client);
+            currentTarget = null;
+            layerRefreshTicks = 0;
+            renderRefreshTicks = 0;
+            cooldownTicks = ThreadLocalRandom.current().nextInt(
+                    config.minBreakDelayTicks, config.maxBreakDelayTicks + 1
+            );
+            return;
+        }
+
+        // Validate existing reachable target or scan for a reachable target on activeLayerY
+        if (currentTarget == null || !SchematicScanner.isTargetStillValid(
+                client, schematicWorld, schematicBounds, config, currentTarget, activeLayerY)) {
+            releaseAttack(client);
+            currentTarget = SchematicScanner.findBestTarget(
+                    client, schematicWorld, schematicBounds, config, activeLayerY
+            );
+        }
+
+        // Nothing within reach -> auto-walk toward the nearest block needing clearing
+        if (currentTarget == null) {
+            if (config.layerByLayer && activeLayerY == Integer.MIN_VALUE) {
+                movementController.stop(client);
+                visualTargetPos = null;
+                if (++statusTickCounter >= 20) {
+                    statusTickCounter = 0;
+                    client.player.sendMessage(Text.literal("[AutoMine] Da dao xong toan bo schematic!"), true);
+                }
+                return;
+            }
+
+            if (config.autoWalk) {
+                if (currentWalkTarget == null
+                        || walkScanTicks <= 0
+                        || !Area3x3Calculator.needsClearing(client, schematicWorld, currentWalkTarget, schematicBounds, config)
+                        || (config.layerByLayer && currentWalkTarget.getY() != activeLayerY)) {
+                    currentWalkTarget = SchematicScanner.findNearestWalkTarget(
+                            client, schematicWorld, schematicBounds, config, activeLayerY
+                    );
+                    walkScanTicks = 15;
+                } else {
+                    walkScanTicks--;
+                }
+
+                visualTargetPos = currentWalkTarget;
+
+                if (currentWalkTarget != null) {
+                    MovementController.MoveResult moveResult =
+                            movementController.walkTowards(client, currentWalkTarget, config);
+
+                    if (++statusTickCounter >= 12) {
+                        statusTickCounter = 0;
+                        if (moveResult == MovementController.MoveResult.BLOCKED_HAZARD) {
+                            client.player.sendMessage(
+                                    Text.literal("[AutoMine] Dung lai: Co vuc sau hoac lava phia truoc (Y=" + activeLayerY + ")"),
+                                    true
+                            );
+                        } else {
+                            client.player.sendMessage(
+                                    Text.literal("[AutoMine] Dang di chuyen toi (" + currentWalkTarget.getX()
+                                            + ", " + currentWalkTarget.getY()
+                                            + ", " + currentWalkTarget.getZ() + ")"),
+                                    true
+                            );
+                        }
+                    }
+                    return;
+                }
+            }
+
+            movementController.stop(client);
+            visualTargetPos = null;
+            if (config.layerByLayer && ++statusTickCounter >= 15) {
+                statusTickCounter = 0;
+                client.player.sendMessage(
+                        Text.literal("[AutoMine] Layer Y=" + activeLayerY + " chua xong - hay di toi gan hon"),
+                        true
+                );
+            }
+            return;
+        }
+
+        // Target is within reach -> stop walking and mine steadily
+        movementController.stop(client);
+        currentWalkTarget = null;
+        visualTargetPos = currentTarget.pos();
+
+        BlockState targetState = client.world.getBlockState(currentTarget.pos());
+        boolean toolReady = ToolManager.selectToolForTarget(
+                client.player, targetState, currentTarget.use3x3(), config
+        );
+        if (!toolReady) {
+            stopAll(client);
+            client.player.sendMessage(
+                    Text.literal("[AutoMine 3x3] Stopped: No safe tool with sufficient durability available."),
+                    false
+            );
+            return;
+        }
+
+        Vec3d aimPoint = RotationController.getFaceAimPoint(currentTarget.pos(), currentTarget.hitSide());
+        boolean aimed = RotationController.rotateSmoothlyTowards(client, client.player, aimPoint, config);
+
+        boolean crosshairLocked = client.crosshairTarget instanceof BlockHitResult hit
+                && hit.getBlockPos().equals(currentTarget.pos())
+                && hit.getSide() == currentTarget.hitSide();
+
+        if (!aimed || !crosshairLocked) {
+            releaseAttack(client);
+            return;
+        }
+
+        if (++statusTickCounter >= 10) {
+            statusTickCounter = 0;
+            String modeTag = currentTarget.use3x3()
+                    ? ("3x3 CENTER (" + currentTarget.score() + "/9, " + currentTarget.hitSide().asString().toUpperCase(Locale.ROOT) + ")")
+                    : "1x1 EDGE";
+            client.player.sendMessage(
+                    Text.literal("[AutoMine] Y=" + currentTarget.pos().getY() + " | " + modeTag),
+                    true
+            );
+        }
+
+        holdAttack(client);
+    }
+
+    private void stopAll(MinecraftClient client) {
+        config.enabled = false;
+        currentTarget = null;
+        currentWalkTarget = null;
+        visualTargetPos = null;
+        releaseAttack(client);
+        movementController.stop(client);
+    }
+
+    private void holdAttack(MinecraftClient client) {
+        if (!holdingAttack || !client.options.attackKey.isPressed()) {
+            client.options.attackKey.setPressed(true);
+            holdingAttack = true;
+        }
+    }
+
+    private void releaseAttack(MinecraftClient client) {
+        if (holdingAttack && client != null && client.options != null) {
+            client.options.attackKey.setPressed(false);
+            holdingAttack = false;
+        }
     }
 }
